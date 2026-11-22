@@ -1,17 +1,24 @@
 import hashlib
+import logging
+import math
 import time
 import uuid
+from collections import defaultdict
 from datetime import datetime
 from typing import Optional, List, Tuple
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from app.names import clean_dr, strip_dr
-from sqlalchemy import update, and_
+from sqlalchemy import update, and_, or_, func, exists, not_, case, text
 from sqlalchemy.orm import Session
+from app.soft_delete import active_filter, is_deleted
+
+logger = logging.getLogger(__name__)
 try:
     from app.database import get_db
     from app.models import (
-        ReportDB, CaseDB, StudyDB, StudyImageDB, StudyNotificationDB, DoctorDB, UserDB, CenterDB
+        ReportDB, CaseDB, StudyDB, StudyImageDB, StudyNotificationDB, DoctorDB, UserDB, CenterDB,
+        CaseAssignedDoctorDB,
     )
     from app.schemas import ReportCreate, ReportResponse, RejectReportRequest
     from app.websocket import manager
@@ -24,7 +31,8 @@ try:
 except ImportError:
     from app.database import get_db
     from app.models import (
-        ReportDB, CaseDB, StudyDB, StudyImageDB, StudyNotificationDB, DoctorDB, UserDB, CenterDB
+        ReportDB, CaseDB, StudyDB, StudyImageDB, StudyNotificationDB, DoctorDB, UserDB, CenterDB,
+        CaseAssignedDoctorDB,
     )
     from app.schemas import ReportCreate, ReportResponse, RejectReportRequest
     from app.websocket import manager
@@ -135,6 +143,57 @@ def db_to_schema(r: ReportDB) -> dict:
         "signatureApplied": meta.get("signatureApplied", False),
     }
 
+def case_to_schema(case: CaseDB) -> dict:
+    meta = case.metadata_ or {}
+    is_urg = bool(case.is_urgent) if case.is_urgent is not None else meta.get("isUrgent", False)
+    return {
+        "id": case.id,
+        "patientNumber": case.patient_number,
+        "fullName": case.full_name,
+        "age": case.age,
+        "ageUnit": meta.get("ageUnit", "Years"),
+        "ageYears": meta.get("ageYears"),
+        "ageMonths": meta.get("ageMonths"),
+        "ageDays": meta.get("ageDays"),
+        "reportDate": meta.get("reportDate"),
+        "gender": case.gender,
+        "phone": case.phone,
+        "radiologyCenterId": case.radiology_center_id,
+        "radiologyCenterName": case.radiology_center_name,
+        "bodyParts": meta.get("bodyParts", []),
+        "modality": meta.get("modality", pricing.DEFAULT_STUDY_MODALITY),
+        "referringPhysicianId": case.referring_physician_id,
+        "referringPhysicianName": clean_dr(case.referring_physician_name),
+        "assignedDoctorId": meta.get("assignedDoctorId"),
+        "assignedDoctorName": clean_dr(meta.get("assignedDoctorName")),
+        "assignedDoctorDegree": meta.get("assignedDoctorDegree", "M.D. (Radiodiagnosis)"),
+        "assignedDoctorRegNo": meta.get("assignedDoctorRegNo") or None,
+        "assignedDoctorIds": meta.get("assignedDoctorIds", ["ALL"]),
+        "claimedByDoctorId": meta.get("claimedByDoctorId"),
+        "claimedByDoctorName": clean_dr(meta.get("claimedByDoctorName")),
+        "claimStatus": meta.get("claimStatus", "UNCLAIMED"),
+        "status": case.status,
+        "isUrgent": is_urg,
+        "isPortable": meta.get("isPortable", False),
+        "centerPatientId": meta.get("centerPatientId"),
+        "studyDate": case.study_date,
+        "clinicalNotes": meta.get("clinicalNotes"),
+        "findings": meta.get("findings"),
+        "impression": meta.get("impression"),
+        "reportsByBodyPart": meta.get("reportsByBodyPart"),
+        "impressionsByBodyPart": meta.get("impressionsByBodyPart"),
+        "dicomFileUrl": file_storage.public_url(meta.get("dicomFileUrl")),
+        "dicomMetadata": meta.get("dicomMetadata"),
+        "docContent": meta.get("docContent"),
+        "dicomSnapshots": file_storage.public_url_list(meta.get("dicomSnapshots")),
+        "uploadedImages": file_storage.public_url_list(meta.get("uploadedImages")),
+        "clinicalHistoryImages": file_storage.public_url_list(meta.get("clinicalHistoryImages")),
+        "hasHeaderUrl": meta.get("hasHeaderUrl", True),
+        "hasNoHeaderUrl": meta.get("hasNoHeaderUrl", True),
+        "createdAt": case.created_at,
+        "signatureApplied": meta.get("signatureApplied", False),
+    }
+
 def study_to_schema(study: StudyDB, case: Optional[CaseDB] = None) -> dict:
     meta = (study.metadata_ or {}) if study else {}
     is_urg = False
@@ -216,6 +275,66 @@ def _doctor_claim_identity_keys(db: Session, user: UserDB) -> set:
         if doc.username:
             keys.add(doc.username)
     return keys
+
+
+def _doctor_case_visibility_conditions(db: Session, current_user: UserDB) -> list:
+    """Doctor visibility filter using ONLY indexed columns:
+    cases.claimed_doctor_id, studies.claimed_by, case_assigned_doctors.
+    No JSON extraction at query time!
+
+    Strict precedence order:
+    (a) studies.claimed_by: if any study is claimed, study owner(s) decide.
+    (b/c) Else claimed_doctor_id: if claimed by me, visible; if claimed by other, hidden.
+    (d) Else unclaimed: visible if allowed by assignment (ALL or assigned to me).
+    """
+    identity_keys = list(_doctor_claim_identity_keys(db, current_user))
+
+    # Precedence (a): Studies claim check
+    study_claimed_by_me = exists().where(
+        and_(
+            StudyDB.case_id == CaseDB.id,
+            StudyDB.claimed_by.in_(identity_keys),
+        )
+    )
+    study_claimed_by_other = exists().where(
+        and_(
+            StudyDB.case_id == CaseDB.id,
+            StudyDB.claimed_by.isnot(None),
+            StudyDB.claimed_by != "",
+            ~StudyDB.claimed_by.in_(identity_keys),
+        )
+    )
+
+    # When no study is claimed by another doctor:
+    # 1. Claimed by me via CaseDB.claimed_doctor_id
+    claimed_by_me = CaseDB.claimed_doctor_id.in_(identity_keys)
+
+    # 2. Or completely unclaimed and open to me
+    is_unclaimed = CaseDB.claimed_doctor_id.is_(None)
+    has_any_assigned = exists().where(CaseAssignedDoctorDB.case_id == CaseDB.id)
+    has_all = exists().where(
+        and_(
+            CaseAssignedDoctorDB.case_id == CaseDB.id,
+            CaseAssignedDoctorDB.doctor_id == "ALL",
+        )
+    )
+    is_assigned_to_me = exists().where(
+        and_(
+            CaseAssignedDoctorDB.case_id == CaseDB.id,
+            CaseAssignedDoctorDB.doctor_id.in_(identity_keys),
+        )
+    )
+    allowed_by_assignment = or_(~has_any_assigned, has_all, is_assigned_to_me)
+
+    open_to_me = and_(is_unclaimed, allowed_by_assignment)
+
+    case_ok_when_no_other_study = or_(claimed_by_me, open_to_me)
+
+    # If study_claimed_by_other is true, only visible if study_claimed_by_me is true.
+    # Otherwise visible if case_ok_when_no_other_study is true.
+    visible_cond = or_(study_claimed_by_me, and_(~study_claimed_by_other, case_ok_when_no_other_study))
+
+    return [visible_cond]
 
 
 def _parse_work_date(raw: Optional[str]):
@@ -443,90 +562,434 @@ def get_my_work(
     }
 
 
-@router.get("")
-def get_reports(
+@router.get("/stats")
+def get_reports_stats(
+    search: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    center_id: Optional[str] = Query(None),
+    doctor_id: Optional[str] = Query(None),
+    body_part: Optional[str] = Query(None),
+    gender: Optional[str] = Query(None),
+    is_urgent: Optional[bool] = Query(None),
+    from_date: Optional[str] = Query(None),
+    to_date: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: UserDB = Depends(get_current_user),
 ):
-    # MGRPERM:get_reports
     require_manager_perm(current_user, "reports", "read")
+    q_search = search.strip() if isinstance(search, str) and search.strip() else None
+    q_status = status.strip() if isinstance(status, str) and status.strip() else None
+    q_center_id = center_id.strip() if isinstance(center_id, str) and center_id.strip() else None
+    q_doctor_id = doctor_id.strip() if isinstance(doctor_id, str) and doctor_id.strip() else None
+    q_body_part = body_part.strip() if isinstance(body_part, str) and body_part.strip() else None
+    q_gender = gender.strip() if isinstance(gender, str) and gender.strip() else None
+    q_is_urgent = is_urgent if isinstance(is_urgent, bool) else None
+    q_from_date = from_date.strip() if isinstance(from_date, str) and from_date.strip() else None
+    q_to_date = to_date.strip() if isinstance(to_date, str) and to_date.strip() else None
+
+    query = _build_reports_query(
+        db=db,
+        current_user=current_user,
+        search=q_search,
+        status=q_status,
+        center_id=q_center_id,
+        doctor_id=q_doctor_id,
+        body_part=q_body_part,
+        gender=q_gender,
+        is_urgent=q_is_urgent,
+        from_date=q_from_date,
+        to_date=q_to_date,
+    )
+    if query is None:
+        return {
+            "total": 0, "completed": 0, "pending": 0, "urgent": 0,
+            "in_review": 0, "unclaimed": 0, "today": 0, "doctorCount": 0
+        }
+
+    from datetime import datetime, timezone, timedelta
+    today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    today_dmy_slash = today_ist.strftime("%d/%m/%Y")
+    today_dmy_dash = today_ist.strftime("%d-%m-%Y")
+    today_iso = today_ist.strftime("%Y-%m-%d")
+
+    stats_row = query.with_entities(
+        func.count(CaseDB.id).label("total"),
+        func.count(CaseDB.id).filter(CaseDB.status == "Completed").label("completed"),
+        func.count(CaseDB.id).filter(CaseDB.status != "Completed").label("pending"),
+        func.count(CaseDB.id).filter(and_(CaseDB.is_urgent == True, CaseDB.status != "Completed")).label("urgent"),
+        func.count(CaseDB.id).filter(CaseDB.status == "In Review").label("in_review"),
+        func.count(CaseDB.id).filter(
+            and_(
+                CaseDB.status == "Pending",
+                or_(CaseDB.claimed_doctor_id == None, CaseDB.claimed_doctor_id == "")
+            )
+        ).label("unclaimed"),
+        func.count(CaseDB.id).filter(
+            or_(
+                CaseDB.study_date.in_([today_dmy_slash, today_dmy_dash, today_iso]),
+                CaseDB.created_at.like(f"{today_iso}%")
+            )
+        ).label("today"),
+    ).first()
+
+    total = stats_row.total if stats_row and stats_row.total is not None else 0
+    completed = stats_row.completed if stats_row and stats_row.completed is not None else 0
+    pending = stats_row.pending if stats_row and stats_row.pending is not None else 0
+    urgent = stats_row.urgent if stats_row and stats_row.urgent is not None else 0
+    in_review = stats_row.in_review if stats_row and stats_row.in_review is not None else 0
+    unclaimed = stats_row.unclaimed if stats_row and stats_row.unclaimed is not None else 0
+    today = stats_row.today if stats_row and stats_row.today is not None else 0
+
+    doc_query = active_filter(db.query(DoctorDB), DoctorDB)
+    doctor_count = doc_query.with_entities(func.count(DoctorDB.id)).scalar() or 0
+
+    return {
+        "total": total,
+        "completed": completed,
+        "pending": pending,
+        "urgent": urgent,
+        "in_review": in_review,
+        "unclaimed": unclaimed,
+        "today": today,
+        "doctorCount": doctor_count,
+    }
+
+
+def _build_reports_query(
+    db: Session,
+    current_user: UserDB,
+    search: Optional[str] = None,
+    status: Optional[str] = None,
+    center_id: Optional[str] = None,
+    doctor_id: Optional[str] = None,
+    body_part: Optional[str] = None,
+    gender: Optional[str] = None,
+    is_urgent: Optional[bool] = None,
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+):
+    query = active_filter(db.query(CaseDB), CaseDB)
+
     if current_user.role == "CENTER":
-        # Every linked centre where this login has Reports >= read
         center_ids = access_svc.center_ids_with(db, current_user, "reports", "read") or []
         if not center_ids:
-            return []
-        reports = (
-            db.query(ReportDB)
-            .filter(ReportDB.radiology_center_id.in_(center_ids))
-            .order_by(ReportDB.created_at.desc())
+            return None
+        query = query.filter(CaseDB.radiology_center_id.in_(center_ids))
+    elif current_user.role == "DOCTOR":
+        for cond in _doctor_case_visibility_conditions(db, current_user):
+            query = query.filter(cond)
+
+    if search:
+        term = f"%{search}%"
+        query = query.filter(
+            or_(
+                CaseDB.full_name.ilike(term),
+                CaseDB.patient_number.ilike(term),
+                CaseDB.phone.ilike(term),
+                CaseDB.radiology_center_name.ilike(term),
+            )
+        )
+    if status and status.upper() != "ALL":
+        query = query.filter(CaseDB.status == status)
+    if center_id and center_id.upper() != "ALL":
+        query = query.filter(CaseDB.radiology_center_id == center_id)
+    if gender and gender.upper() != "ALL":
+        query = query.filter(CaseDB.gender == gender)
+    if is_urgent is not None:
+        query = query.filter(CaseDB.is_urgent == is_urgent)
+    if body_part and body_part.upper() != "ALL":
+        bp_term = f"%{body_part}%"
+        query = query.filter(
+            exists().where(and_(StudyDB.case_id == CaseDB.id, StudyDB.body_part.ilike(bp_term)))
+        )
+    if doctor_id and doctor_id.upper() != "ALL":
+        query = query.filter(
+            or_(
+                CaseDB.claimed_doctor_id == doctor_id,
+                CaseDB.assigned_doctor_id == doctor_id,
+                CaseDB.referring_physician_id == doctor_id,
+                exists().where(
+                    and_(
+                        StudyDB.case_id == CaseDB.id,
+                        or_(StudyDB.claimed_by == doctor_id, StudyDB.signed_by == doctor_id),
+                    )
+                ),
+                exists().where(
+                    and_(
+                        CaseAssignedDoctorDB.case_id == CaseDB.id,
+                        CaseAssignedDoctorDB.doctor_id == doctor_id,
+                    )
+                ),
+            )
+        )
+    if from_date:
+        query = query.filter(CaseDB.study_date >= from_date)
+    if to_date:
+        query = query.filter(CaseDB.study_date <= to_date)
+
+    return query
+
+
+def _order_reports_query(query, db: Session):
+    # Date-wise descending, with urgent entries on top for each date,
+    # followed by partial cases, then created_at desc, and id desc.
+    return query.order_by(
+        func.substr(CaseDB.created_at, 1, 10).desc().nullslast(),
+        CaseDB.is_urgent.desc().nullslast(),
+        CaseDB.is_partial.desc().nullslast(),
+        CaseDB.created_at.desc().nullslast(),
+        CaseDB.id.desc(),
+    )
+
+
+def _load_case_items(cases: list, db: Session) -> list:
+    if not cases:
+        return []
+
+    case_ids = [c.id for c in cases]
+
+    # Batch Query 1: Studies for all fetched cases (ordered by created_at, id)
+    all_studies = (
+        db.query(StudyDB)
+        .filter(StudyDB.case_id.in_(case_ids))
+        .order_by(StudyDB.case_id, StudyDB.created_at.asc(), StudyDB.id.asc())
+        .all()
+    )
+    studies_by_case = defaultdict(list)
+    for s in all_studies:
+        studies_by_case[s.case_id].append(s)
+
+    # Batch Query 2: Images for all studies of these cases (timestamp + id tiebreaker)
+    study_ids = [s.id for s in all_studies]
+    images_by_study = defaultdict(list)
+    if study_ids:
+        try:
+            img_rows = (
+                db.query(StudyImageDB.study_id, StudyImageDB.image_url)
+                .filter(StudyImageDB.study_id.in_(study_ids))
+                .order_by(StudyImageDB.created_at.asc(), StudyImageDB.id.asc())
+                .all()
+            )
+            for sid, url in img_rows:
+                images_by_study[sid].append(url)
+        except Exception as e:
+            logger.warning("Batch study images lookup skipped: %s", e)
+
+    # Batch Query 3: Pending edits for these cases
+    pending_edits = set()
+    try:
+        from app.models import PendingApprovalDB
+        p_rows = (
+            db.query(PendingApprovalDB.entity_id)
+            .filter(
+                PendingApprovalDB.entity_id.in_(case_ids),
+                PendingApprovalDB.status == "PENDING",
+                PendingApprovalDB.action_type == "UPDATE_CASE",
+            )
             .all()
         )
-    elif current_user.role == "DOCTOR":
-        identity_keys = _doctor_claim_identity_keys(db, current_user)
-        all_reports = db.query(ReportDB).order_by(ReportDB.created_at.desc()).all()
-        reports = []
-        for r in all_reports:
-            case = db.query(CaseDB).filter(CaseDB.id == r.id).first()
-            studies = db.query(StudyDB).filter(StudyDB.case_id == r.id).all() if case else []
+        pending_edits = {r[0] for r in p_rows}
+    except Exception as e:
+        logger.warning("Batch pending edit lookup skipped: %s", e)
 
-            claimed_by = None
-            for s in studies:
-                if s.claimed_by:
-                    claimed_by = str(s.claimed_by)
-                    break
-            if not claimed_by and case:
-                cmeta = case.metadata_ or {}
-                if cmeta.get("claimedByDoctorId"):
-                    claimed_by = str(cmeta["claimedByDoctorId"])
-            if not claimed_by:
-                rmeta = r.metadata_ or {}
-                if rmeta.get("claimedByDoctorId"):
-                    claimed_by = str(rmeta["claimedByDoctorId"])
-                elif r.assigned_doctor_id and r.assigned_doctor_id != "ALL" and r.status in ("In Review", "CLAIMED", "Completed"):
-                    claimed_by = str(r.assigned_doctor_id)
-
-            assigned_ids = (r.metadata_ or {}).get("assignedDoctorIds", ["ALL"])
-            if case:
-                assigned_ids = (case.metadata_ or {}).get("assignedDoctorIds", assigned_ids)
-
-            if claimed_by:
-                # If any doctor accepted the upload, other doctors must NOT see that data
-                if claimed_by in identity_keys:
-                    reports.append(r)
-            else:
-                # If completely unclaimed, visible if assigned to this doctor or ALL
-                if "ALL" in assigned_ids or any(str(k) in assigned_ids for k in identity_keys):
-                    reports.append(r)
-    else:
-        # SUPER_ADMIN, MANAGER
-        reports = db.query(ReportDB).order_by(ReportDB.created_at.desc()).all()
+    # Batch Query 4: Check if any legacy ReportDB exists for these cases
+    existing_reports = {}
+    try:
+        rep_rows = db.query(ReportDB).filter(ReportDB.id.in_(case_ids)).all()
+        existing_reports = {r.id: r for r in rep_rows}
+    except Exception:
+        pass
 
     try:
-        from app.routers.study_reports import (
-            case_studies_ordered, enrich_case_item, worklist_sort_key,
-        )
+        from app.routers.study_reports import enrich_case_item
     except ImportError:
-        from app.routers.study_reports import (
-            case_studies_ordered, enrich_case_item, worklist_sort_key,
-        )
-    try:
-        from app.soft_delete import is_deleted
-    except ImportError:
-        from app.soft_delete import is_deleted
+        from app.routers.study_reports import enrich_case_item
+
     res = []
-    for r in reports:
-        case = db.query(CaseDB).filter(CaseDB.id == r.id).first()
-        if case and is_deleted(case):
-            continue
-        studies = case_studies_ordered(db, r.id) if case else []
-        item = db_to_schema(r)
-        if case:
-            item = enrich_case_item(item, case, studies)
-        else:
-            item["isPartial"] = False
+    for c in cases:
+        r = existing_reports.get(c.id)
+        item = db_to_schema(r) if r else case_to_schema(c)
+        studies = studies_by_case.get(c.id, [])
+        item = enrich_case_item(
+            item,
+            c,
+            studies,
+            images_by_study=images_by_study,
+            pending_edit=(c.id in pending_edits),
+        )
         res.append(item)
-    res.sort(key=worklist_sort_key)
+
+    # Ordering is fully handled in SQL, preserving order across pages
     return res
+
+
+@router.get("/export")
+def export_reports(
+    search: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    center_id: Optional[str] = Query(None),
+    doctor_id: Optional[str] = Query(None),
+    body_part: Optional[str] = Query(None),
+    gender: Optional[str] = Query(None),
+    is_urgent: Optional[bool] = Query(None),
+    from_date: Optional[str] = Query(None),
+    to_date: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(get_current_user),
+):
+    q_search = search.strip() if isinstance(search, str) and search.strip() else None
+    q_status = status.strip() if isinstance(status, str) and status.strip() else None
+    q_center_id = center_id.strip() if isinstance(center_id, str) and center_id.strip() else None
+    q_doctor_id = doctor_id.strip() if isinstance(doctor_id, str) and doctor_id.strip() else None
+    q_body_part = body_part.strip() if isinstance(body_part, str) and body_part.strip() else None
+    q_gender = gender.strip() if isinstance(gender, str) and gender.strip() else None
+    q_is_urgent = is_urgent if isinstance(is_urgent, bool) else None
+    q_from_date = from_date.strip() if isinstance(from_date, str) and from_date.strip() else None
+    q_to_date = to_date.strip() if isinstance(to_date, str) and to_date.strip() else None
+
+    require_manager_perm(current_user, "reports", "read")
+    query = _build_reports_query(
+        db=db,
+        current_user=current_user,
+        search=q_search,
+        status=q_status,
+        center_id=q_center_id,
+        doctor_id=q_doctor_id,
+        body_part=q_body_part,
+        gender=q_gender,
+        is_urgent=q_is_urgent,
+        from_date=q_from_date,
+        to_date=q_to_date,
+    )
+    if query is None:
+        return {"items": [], "total": 0}
+
+    total_matches = query.with_entities(func.count(CaseDB.id)).scalar() or 0
+    if total_matches > 5000:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Export exceeds limit of 5,000 cases ({total_matches:,} matches). Please refine your search or date filters.",
+        )
+
+    # Chunk in batches of 500 cases, returning only fields needed by label printing
+    CHUNK_SIZE = 500
+    items = []
+    query = _order_reports_query(query, db)
+    offset = 0
+    while offset < total_matches:
+        chunk_cases = query.offset(offset).limit(CHUNK_SIZE).all()
+        if not chunk_cases:
+            break
+        chunk_case_ids = [c.id for c in chunk_cases]
+        chunk_studies = (
+            db.query(StudyDB.case_id, StudyDB.body_part, StudyDB.modality)
+            .filter(StudyDB.case_id.in_(chunk_case_ids))
+            .order_by(StudyDB.created_at.asc(), StudyDB.id.asc())
+            .all()
+        )
+        studies_by_case = defaultdict(list)
+        for s in chunk_studies:
+            studies_by_case[s.case_id].append(s)
+
+        for c in chunk_cases:
+            c_studies = studies_by_case.get(c.id, [])
+            modality = "X-Ray"
+            for st in c_studies:
+                if st.modality:
+                    modality = st.modality
+                    break
+            cmeta = c.metadata_ or {}
+            items.append({
+                "id": c.id,
+                "fullName": c.full_name,
+                "age": c.age,
+                "ageUnit": cmeta.get("ageUnit", "Years"),
+                "gender": c.gender,
+                "studyDate": c.study_date,
+                "bodyParts": [s.body_part for s in c_studies if s.body_part],
+                "modality": modality,
+                "patientNumber": c.patient_number,
+                "referringPhysicianName": c.referring_physician_name or cmeta.get("referringPhysicianName", ""),
+            })
+        offset += CHUNK_SIZE
+
+    return {"items": items, "total": len(items)}
+
+
+@router.get("")
+def get_reports(
+    page: Optional[int] = Query(None, ge=1),
+    page_size: Optional[int] = Query(None, ge=1, le=200),
+    search: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    center_id: Optional[str] = Query(None),
+    doctor_id: Optional[str] = Query(None),
+    body_part: Optional[str] = Query(None),
+    gender: Optional[str] = Query(None),
+    is_urgent: Optional[bool] = Query(None),
+    from_date: Optional[str] = Query(None),
+    to_date: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(get_current_user),
+):
+    # Sanitize query parameters (handles both FastAPI request parsing and direct Python calls)
+    q_page = page if isinstance(page, int) else None
+    q_page_size = page_size if isinstance(page_size, int) else None
+    q_search = search.strip() if isinstance(search, str) and search.strip() else None
+    q_status = status.strip() if isinstance(status, str) and status.strip() else None
+    q_center_id = center_id.strip() if isinstance(center_id, str) and center_id.strip() else None
+    q_doctor_id = doctor_id.strip() if isinstance(doctor_id, str) and doctor_id.strip() else None
+    q_body_part = body_part.strip() if isinstance(body_part, str) and body_part.strip() else None
+    q_gender = gender.strip() if isinstance(gender, str) and gender.strip() else None
+    q_is_urgent = is_urgent if isinstance(is_urgent, bool) else None
+    q_from_date = from_date.strip() if isinstance(from_date, str) and from_date.strip() else None
+    q_to_date = to_date.strip() if isinstance(to_date, str) and to_date.strip() else None
+
+    # MGRPERM:get_reports
+    require_manager_perm(current_user, "reports", "read")
+    query = _build_reports_query(
+        db=db,
+        current_user=current_user,
+        search=q_search,
+        status=q_status,
+        center_id=q_center_id,
+        doctor_id=q_doctor_id,
+        body_part=q_body_part,
+        gender=q_gender,
+        is_urgent=q_is_urgent,
+        from_date=q_from_date,
+        to_date=q_to_date,
+    )
+    if query is None:
+        if q_page is not None:
+            return {"items": [], "total": 0, "page": q_page, "page_size": q_page_size or 100, "total_pages": 0}
+        return []
+
+    # Use query.with_entities(func.count(CaseDB.id)) for efficient total counting
+    total = query.with_entities(func.count(CaseDB.id)).scalar() or 0
+
+    # SQL order including urgent and partial grouping
+    query = _order_reports_query(query, db)
+
+    if q_page is not None:
+        eff_page_size = q_page_size or 100
+        cases = query.offset((q_page - 1) * eff_page_size).limit(eff_page_size).all()
+    else:
+        eff_page_size = q_page_size or 200
+        cases = query.limit(eff_page_size).all()
+
+    items = _load_case_items(cases, db)
+
+    if q_page is not None:
+        return {
+            "items": items,
+            "total": total,
+            "page": q_page,
+            "page_size": eff_page_size,
+            "totalPages": math.ceil(total / eff_page_size) if eff_page_size else 1,
+            "total_pages": math.ceil(total / eff_page_size) if eff_page_size else 1,
+        }
+    return items
 
 @router.get("/{report_id}")
 def get_report(
@@ -834,6 +1297,8 @@ async def save_report_core(report_in: ReportCreate, db: Session):
             study_date=report_in.studyDate,
             created_at=created_at,
             metadata_=meta_payload,
+            assigned_doctor_id=report_in.assignedDoctorId,
+            claimed_doctor_id=report_in.claimedByDoctorId,
         )
         db.add(case_obj)
     else:
@@ -846,6 +1311,9 @@ async def save_report_core(report_in: ReportCreate, db: Session):
         case_obj.radiology_center_name = report_in.radiologyCenterName
         case_obj.referring_physician_id = report_in.referringPhysicianId
         case_obj.referring_physician_name = report_in.referringPhysicianName
+        case_obj.assigned_doctor_id = report_in.assignedDoctorId
+        if report_in.claimedByDoctorId:
+            case_obj.claimed_doctor_id = report_in.claimedByDoctorId
         case_obj.status = report_in.status
         case_obj.is_urgent = is_urg
         case_obj.study_date = report_in.studyDate
@@ -1008,6 +1476,9 @@ async def save_report_core(report_in: ReportCreate, db: Session):
 
     case_obj = db.query(CaseDB).filter(CaseDB.id == rep_id).first()
     studies = case_studies_ordered(db, rep_id) if case_obj else []
+    if case_obj:
+        case_ops.maintain_case_state(db, case_obj, studies, assigned_doctor_ids=report_in.assignedDoctorIds)
+        db.commit()
     if case_obj and studies:
         result = enrich_case_item(result, case_obj, studies)
 
@@ -1151,6 +1622,8 @@ async def claim_report(
     if case_row:
         if case_row.status == "Pending":
             case_row.status = "In Review"
+        case_row.claimed_doctor_id = claim_req.doctorId
+        case_row.assigned_doctor_id = claim_req.doctorId
         cmeta = dict(case_row.metadata_ or {})
         cmeta["claimedByDoctorId"] = claim_req.doctorId
         cmeta["claimedByDoctorName"] = claim_req.doctorName
@@ -1160,6 +1633,8 @@ async def claim_report(
         case_row.metadata_ = cmeta
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(case_row, "metadata_")
+        case_ops.maintain_case_state(db, case_row)
+        db.commit()
 
     # Sync legacy ReportDB metadata for UI compatibility
     report = db.query(ReportDB).filter((ReportDB.id == target_case_id) | (ReportDB.id == report_id)).first()

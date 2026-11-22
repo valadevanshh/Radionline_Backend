@@ -70,14 +70,6 @@ try:
 except Exception as e:
     logger.warning(f"Report comments table ensure skipped: {e}")
 
-try:
-    from app.routers.study_reports import ensure_study_report_columns
-except ImportError:
-    from app.routers.study_reports import ensure_study_report_columns
-try:
-    ensure_study_report_columns(engine)
-except Exception as e:
-    logger.warning(f"Study report columns ensure skipped: {e}")
 
 try:
     from app.soft_delete import ensure_soft_delete_columns

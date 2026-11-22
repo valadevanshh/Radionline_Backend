@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-TEMP = tempfile.TemporaryDirectory(prefix="pacs-workflow-")
+TEMP = tempfile.TemporaryDirectory(prefix="pacs-workflow-", ignore_cleanup_errors=True)
 os.environ.update({
     "DATABASE_URL": "sqlite:///" + (Path(TEMP.name) / "test.db").as_posix(),
     "ALLOW_SQLITE_FALLBACK": "false", "ENVIRONMENT": "development",
@@ -100,10 +100,11 @@ class PacsWorkflowTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             self.draft(findings="Forbidden")
         self.assertEqual(error.exception.status_code, 409)
-        with self.assertRaises(HTTPException) as error:
-            asyncio.run(sign_study_report("case-a", "study-a", StudyReportPayload(findings="Forbidden"), self.db, self.user))
-        self.assertEqual(error.exception.status_code, 403)
-        self.assertEqual(self.study.findings, "Original template findings")
+        # Editable-report rule: doctors can update findings/impression on signed reports
+        res = asyncio.run(sign_study_report("case-a", "study-a", StudyReportPayload(findings="Updated findings"), self.db, self.user))
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.study.findings, "Updated findings")
+        self.assertEqual(self.study.report_status, "SIGNED")
 
     def test_completed_case_is_read_only(self):
         self.cases[0].status = "Completed"

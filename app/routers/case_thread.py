@@ -32,6 +32,7 @@ try:
     from app import billing as billing_svc
     from app import notifications as notif_svc
     from app import access as access_svc
+    from app.case_ops import maintain_case_state
 except ImportError:
     from app.database import get_db, engine
     from app.models import (
@@ -56,6 +57,7 @@ except ImportError:
     from app import billing as billing_svc
     from app import notifications as notif_svc
     from app import access as access_svc
+    from app.case_ops import maintain_case_state
 
 logger = logging.getLogger(__name__)
 
@@ -560,23 +562,14 @@ async def flag_and_reassign(
     # Fully signed (completed) case: every study moves to the new doctor and is
     # snapshotted + reverted to DRAFT so they can edit and re-sign.
     # Partially signed case (paused per-study flow): unchanged behaviour —
-    # already-signed studies stay with the original doctor, pending ones move.
-    fully_signed = all(study_report_status(s) == "SIGNED" for s in studies)
     moved = []
     reverted = []
     for study in studies:
-        if study_report_status(study) == "SIGNED":
-            if not fully_signed:
-                continue
+        if study_report_status(study) == "SIGNED" or _has_report_content(study) or getattr(study, "signed_at", None):
             _snapshot_and_unsign_study(
                 study, event="REASSIGN", reason=reason, actor=current_user, when=when
             )
             reverted.append(study.id)
-        elif _has_report_content(study):
-            # Unsigned draft by the previous doctor: keep it in history too
-            _snapshot_and_unsign_study(
-                study, event="REASSIGN", reason=reason, actor=current_user, when=when
-            )
         # The new doctor starts from a blank report; previous versions stay in
         # studies.metadata.reportHistory (Super Admin can view them).
         _clear_active_report(study)
@@ -589,6 +582,18 @@ async def flag_and_reassign(
     if unsigned:
         _revert_case_to_pending(db, case)
 
+    from sqlalchemy.orm.attributes import flag_modified
+
+    case.claimed_doctor_id = target.id
+    case.assigned_doctor_id = target.id
+    cmeta = dict(case.metadata_ or {})
+    cmeta["claimedByDoctorId"] = target.id
+    cmeta["claimedByDoctorName"] = target.full_name
+    cmeta["assignedDoctorId"] = target.id
+    cmeta["assignedDoctorIds"] = [target.id]
+    case.metadata_ = cmeta
+    flag_modified(case, "metadata_")
+
     if moved:
         report = db.query(ReportDB).filter(ReportDB.id == case.id).first()
         if report:
@@ -597,8 +602,13 @@ async def flag_and_reassign(
             rmeta = dict(report.metadata_ or {})
             rmeta["claimedByDoctorId"] = target.id
             rmeta["claimedByDoctorName"] = target.full_name
+            rmeta["assignedDoctorId"] = target.id
+            rmeta["assignedDoctorIds"] = [target.id]
             rmeta["claimStatus"] = "CLAIMED"
             report.metadata_ = rmeta
+            flag_modified(report, "metadata_")
+
+    maintain_case_state(db, case, studies, assigned_doctor_ids=[target.id])
 
     # Doctor payout: nothing changes at reassignment. The original doctor's
     # payout lines stay ACTIVE; any clawback happens only when the new doctor
@@ -732,6 +742,7 @@ async def request_recheck(
         elif (s.status or "") == "Completed":
             s.status = "CLAIMED"
     _revert_case_to_active(db, case)
+    maintain_case_state(db, case, studies)
 
     doctor_id = (current_user.metadata_ or {}).get("doctorId")
     row = _add_comment_row(

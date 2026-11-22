@@ -69,6 +69,16 @@ class CaseDB(Base):
     created_at = Column(String(50), nullable=False)
     metadata_ = Column("metadata", JSON_TYPE, nullable=True, default={})
     deleted_at = Column(String(50), nullable=True, index=True)
+    is_partial = Column(Boolean, default=False, nullable=True, index=True)
+    claimed_doctor_id = Column(String(100), nullable=True, index=True)
+    assigned_doctor_id = Column(String(100), nullable=True, index=True)
+
+class CaseAssignedDoctorDB(Base):
+    __tablename__ = "case_assigned_doctors"
+    __table_args__ = {'extend_existing': True}
+
+    case_id = Column(String(100), ForeignKey("cases.id", ondelete="CASCADE"), primary_key=True)
+    doctor_id = Column(String(100), primary_key=True, index=True)
 
 class StudyDB(Base):
     __tablename__ = "studies"

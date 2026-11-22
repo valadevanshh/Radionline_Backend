@@ -14,13 +14,13 @@ from sqlalchemy.orm.attributes import flag_modified
 try:
     from app.models import (
         CaseDB, StudyDB, StudyImageDB, StudyNotificationDB, ReportDB, ReportCommentDB,
-        ReportPublicLinkDB, ImageAnnotationDB, UserNotificationDB, UserDB,
+        ReportPublicLinkDB, ImageAnnotationDB, UserNotificationDB, UserDB, CaseAssignedDoctorDB,
     )
     from app import storage as file_storage
 except ImportError:
     from app.models import (
         CaseDB, StudyDB, StudyImageDB, StudyNotificationDB, ReportDB, ReportCommentDB,
-        ReportPublicLinkDB, ImageAnnotationDB, UserNotificationDB, UserDB,
+        ReportPublicLinkDB, ImageAnnotationDB, UserNotificationDB, UserDB, CaseAssignedDoctorDB,
     )
     from app import storage as file_storage
 
@@ -338,3 +338,87 @@ def add_edit_note(db: Session, case: CaseDB, user: Optional[UserDB], text: str) 
         body=f"Patient details updated. {text}"[:4000],
         created_at=_now_iso(),
     ))
+
+
+def maintain_case_state(
+    db: Session,
+    case: CaseDB,
+    studies: Optional[list] = None,
+    assigned_doctor_ids: Optional[list] = None,
+) -> None:
+    """Keep maintained columns (is_partial, claimed_doctor_id, assigned_doctor_id)
+    and case_assigned_doctors in sync across every code path.
+    """
+    if studies is None:
+        studies = db.query(StudyDB).filter(StudyDB.case_id == case.id).all()
+
+    # 1. Update is_partial
+    # Count a study as signed the same way the row flag does (report_status='SIGNED' or status='Completed')
+    signed = sum(
+        1 for s in studies
+        if (getattr(s, "report_status", None) or "").strip().upper() == "SIGNED"
+        or (s.status or "") == "Completed"
+    )
+    total = len(studies)
+    case.is_partial = bool(total > 0 and 0 < signed < total and (case.status or "") != "Completed")
+
+    # 2. Update claimed_doctor_id with strict precedence
+    claimed_doc = None
+    # (a) If any study is claimed, study owner decides
+    for s in studies:
+        if s.claimed_by and str(s.claimed_by).strip():
+            claimed_doc = str(s.claimed_by).strip()
+            break
+
+    # (b) Else if case metadata claimedByDoctorId is set
+    cmeta = dict(case.metadata_ or {})
+    if not claimed_doc and cmeta.get("claimedByDoctorId"):
+        claimed_doc = str(cmeta["claimedByDoctorId"]).strip()
+
+    # (c) Else if report metadata claimedByDoctorId / assigned_doctor_id is claimed
+    report = db.query(ReportDB).filter(ReportDB.id == case.id).first()
+    if not claimed_doc and report:
+        rmeta = dict(report.metadata_ or {})
+        if rmeta.get("claimedByDoctorId"):
+            claimed_doc = str(rmeta["claimedByDoctorId"]).strip()
+        elif (
+            report.assigned_doctor_id
+            and str(report.assigned_doctor_id).strip()
+            and report.assigned_doctor_id != "ALL"
+            and report.status in ("In Review", "CLAIMED", "Completed")
+        ):
+            claimed_doc = str(report.assigned_doctor_id).strip()
+
+    case.claimed_doctor_id = claimed_doc
+
+    # 3. Update assigned_doctor_id
+    if cmeta.get("assignedDoctorId"):
+        case.assigned_doctor_id = str(cmeta["assignedDoctorId"]).strip()
+    elif report and report.assigned_doctor_id:
+        case.assigned_doctor_id = str(report.assigned_doctor_id).strip()
+
+    # 4. Sync case_assigned_doctors
+    assigned_list = []
+    if assigned_doctor_ids is None:
+        assigned_doctor_ids = cmeta.get("assignedDoctorIds")
+        if assigned_doctor_ids is None and report:
+            assigned_doctor_ids = (report.metadata_ or {}).get("assignedDoctorIds")
+
+    if isinstance(assigned_doctor_ids, list):
+        assigned_list.extend(str(d).strip() for d in assigned_doctor_ids if d and str(d).strip())
+    elif isinstance(assigned_doctor_ids, str) and assigned_doctor_ids.strip():
+        assigned_list.append(assigned_doctor_ids.strip())
+
+    # If case has an explicit assignedDoctorId in cmeta (and not "ALL"), ensure it is in assigned_list
+    case_assigned_doc = cmeta.get("assignedDoctorId")
+    if case_assigned_doc and str(case_assigned_doc).strip() and str(case_assigned_doc).strip() != "ALL":
+        doc_str = str(case_assigned_doc).strip()
+        if doc_str not in assigned_list:
+            assigned_list.append(doc_str)
+
+    try:
+        db.query(CaseAssignedDoctorDB).filter(CaseAssignedDoctorDB.case_id == case.id).delete()
+        for doc_id in assigned_list:
+            db.add(CaseAssignedDoctorDB(case_id=case.id, doctor_id=doc_id))
+    except Exception as e:
+        logger.warning("Could not sync case_assigned_doctors for %s: %s", case.id, e)

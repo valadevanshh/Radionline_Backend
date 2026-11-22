@@ -195,60 +195,6 @@ def ensure_study_report_columns(bind=None) -> None:
                 conn.execute(sa_text(f"ALTER TABLE cases ADD COLUMN {col} {ddl}"))
             logger.info("Added cases.%s", col)
 
-    # Migrate legacy content into per-study fields (additive)
-    Session = sessionmaker(bind=target)
-    db = Session()
-    try:
-        cases = db.query(CaseDB).all()
-        for case in cases:
-            studies = (
-                db.query(StudyDB)
-                .filter(StudyDB.case_id == case.id)
-                .order_by(StudyDB.created_at.asc(), StudyDB.id.asc())
-                .all()
-            )
-            if not studies:
-                continue
-            meta = case.metadata_ or {}
-            rbp = meta.get("reportsByBodyPart") or {}
-            ibp = meta.get("impressionsByBodyPart") or {}
-            report_row = db.query(ReportDB).filter(ReportDB.id == case.id).first()
-            rmeta = (report_row.metadata_ if report_row else None) or {}
-            if not rbp:
-                rbp = rmeta.get("reportsByBodyPart") or {}
-            if not ibp:
-                ibp = rmeta.get("impressionsByBodyPart") or {}
-            case_done = (case.status or "") == "Completed"
-            for st in studies:
-                if (not st.findings) and st.body_part and st.body_part in rbp:
-                    st.findings = rbp.get(st.body_part)
-                if (not st.impression) and st.body_part and st.body_part in ibp:
-                    st.impression = ibp.get(st.body_part)
-                rs = (getattr(st, "report_status", None) or "").strip().upper()
-                if not rs or rs == "PENDING":
-                    if case_done or (st.status or "") == "Completed":
-                        st.report_status = "SIGNED"
-                        if not getattr(st, "signed_at", None):
-                            st.signed_at = case.created_at
-                        if not getattr(st, "signed_by", None) and st.claimed_by:
-                            st.signed_by = st.claimed_by
-                            st.signed_by_name = st.claimed_by_name
-                    elif st.findings or st.impression:
-                        st.report_status = "DRAFT"
-                    else:
-                        st.report_status = "PENDING"
-                if not getattr(st, "technique", None):
-                    st.technique = (
-                        f"{st.modality or 'X-Ray'} - {st.body_part}"
-                        if st.body_part
-                        else (st.modality or "X-Ray")
-                    )
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        logger.warning("Per-study migration skipped: %s", e)
-    finally:
-        db.close()
 
 
 def study_report_status(study: StudyDB) -> str:
@@ -291,52 +237,62 @@ def worklist_sort_key(item: dict) -> tuple:
     return (urgent, partial, created)
 
 
-def enrich_case_item(item: dict, case: CaseDB, studies: list) -> dict:
+def enrich_case_item(
+    item: dict,
+    case: CaseDB,
+    studies: list,
+    images_by_study: Optional[dict] = None,
+    pending_edit: Optional[bool] = None,
+) -> dict:
     signed, total = signed_count(studies)
     item["studyCount"] = total
     item["signedStudyCount"] = signed
     item["pendingStudyCount"] = max(0, total - signed)
     item["isPartial"] = bool(total > 0 and 0 < signed < total)
-    # Per-study image URLs (list row "+" expander); one query per case
-    images_by_study: dict = {}
-    try:
-        from sqlalchemy.orm import object_session
+    # Per-study image URLs (list row "+" expander); one query per case if not pre-fetched
+    if images_by_study is None:
+        images_by_study = {}
         try:
-            from app.models import StudyImageDB
-        except ImportError:
-            from app.models import StudyImageDB
-        sess = object_session(case) if case is not None else None
-        ids = [s.id for s in studies]
-        if sess is not None and ids:
-            rows = (
-                sess.query(StudyImageDB.study_id, StudyImageDB.image_url)
-                .filter(StudyImageDB.study_id.in_(ids))
-                .order_by(StudyImageDB.created_at.asc())
-                .all()
-            )
-            for sid, url in rows:
-                images_by_study.setdefault(sid, []).append(url)
-    except Exception as e:  # never break the list over thumbnails
-        logger.warning("Study images lookup skipped: %s", e)
+            from sqlalchemy.orm import object_session
+            try:
+                from app.models import StudyImageDB
+            except ImportError:
+                from app.models import StudyImageDB
+            sess = object_session(case) if case is not None else None
+            ids = [s.id for s in studies]
+            if sess is not None and ids:
+                rows = (
+                    sess.query(StudyImageDB.study_id, StudyImageDB.image_url)
+                    .filter(StudyImageDB.study_id.in_(ids))
+                    .order_by(StudyImageDB.created_at.asc())
+                    .all()
+                )
+                for sid, url in rows:
+                    images_by_study.setdefault(sid, []).append(url)
+        except Exception as e:  # never break the list over thumbnails
+            logger.warning("Study images lookup skipped: %s", e)
     # Patient-details edit waiting for Super Admin review -> "In Review" marker
-    try:
+    if pending_edit is None:
         try:
-            from app.models import PendingApprovalDB
-        except ImportError:
-            from app.models import PendingApprovalDB
-        sess2 = object_session(case) if case is not None else None
-        item["pendingEdit"] = bool(
-            sess2 is not None
-            and sess2.query(PendingApprovalDB.id)
-            .filter(
-                PendingApprovalDB.entity_id == case.id,
-                PendingApprovalDB.status == "PENDING",
-                PendingApprovalDB.action_type == "UPDATE_CASE",
+            try:
+                from app.models import PendingApprovalDB
+            except ImportError:
+                from app.models import PendingApprovalDB
+            sess2 = object_session(case) if case is not None else None
+            item["pendingEdit"] = bool(
+                sess2 is not None
+                and sess2.query(PendingApprovalDB.id)
+                .filter(
+                    PendingApprovalDB.entity_id == case.id,
+                    PendingApprovalDB.status == "PENDING",
+                    PendingApprovalDB.action_type == "UPDATE_CASE",
+                )
+                .first()
             )
-            .first()
-        )
-    except Exception as e:
-        logger.warning("Pending edit lookup skipped: %s", e)
+        except Exception as e:
+            logger.warning("Pending edit lookup skipped: %s", e)
+    else:
+        item["pendingEdit"] = bool(pending_edit)
     item["studies"] = [
         {
             "id": s.id,
@@ -420,14 +376,28 @@ def resolve_case_and_study(db: Session, case_id: str, study_id: str):
     return case, study
 
 
-def doctor_may_edit_study(db: Session, user: UserDB, study: StudyDB) -> None:
+def doctor_may_edit_study(db: Session, user: UserDB, study: StudyDB, case: Optional[CaseDB] = None) -> None:
     if user.role in ("SUPER_ADMIN", "MANAGER"):
         return
     if user.role != "DOCTOR":
         raise HTTPException(status_code=403, detail="Only doctors can edit study reports")
     keys = {str(k) for k in _doctor_claim_identity_keys(db, user)}
-    if not study.claimed_by or str(study.claimed_by) not in keys:
-        raise HTTPException(status_code=403, detail="Study is not claimed by you")
+    if study.claimed_by and str(study.claimed_by) in keys:
+        return
+    # If the case itself is claimed by or assigned to this doctor, allow editing/claiming the study
+    if not study.claimed_by:
+        if case is None:
+            case = db.query(CaseDB).filter(CaseDB.id == study.case_id).first()
+        if case and (
+            (case.claimed_doctor_id and str(case.claimed_doctor_id) in keys)
+            or (case.assigned_doctor_id and str(case.assigned_doctor_id) in keys)
+        ):
+            doc = db.query(DoctorDB).filter(DoctorDB.id.in_(list(keys))).first()
+            study.claimed_by = doc.id if doc else next(iter(keys))
+            study.claimed_by_name = doc.full_name if doc else user.name
+            study.status = "CLAIMED"
+            return
+    raise HTTPException(status_code=403, detail="Study is not claimed by you")
 
 
 def apply_study_payload(study: StudyDB, payload: StudyReportPayload) -> None:
@@ -489,6 +459,14 @@ def sync_case_report_maps(db: Session, case: CaseDB, studies: list) -> None:
         f"[ {s.body_part} ]\n{s.impression or ''}" for s in studies if s.body_part
     )
     case.metadata_ = meta
+
+    # Maintain high-performance indexing columns on CaseDB
+    try:
+        from app.case_ops import maintain_case_state
+    except ImportError:
+        from app.case_ops import maintain_case_state
+    maintain_case_state(db, case, studies)
+
     report = db.query(ReportDB).filter(ReportDB.id == case.id).first()
     if report:
         rmeta = dict(report.metadata_ or {})
@@ -665,7 +643,7 @@ async def save_study_draft(
     current_user: UserDB = Depends(get_current_user),
 ):
     case, study = resolve_case_and_study(db, case_id, study_id)
-    doctor_may_edit_study(db, current_user, study)
+    doctor_may_edit_study(db, current_user, study, case)
     if current_user.role == "DOCTOR" and (case.status or "") == "Completed":
         raise HTTPException(status_code=403, detail="Completed reports are read-only")
     if study_report_status(study) == "SIGNED":
@@ -710,7 +688,7 @@ async def sign_study_report(
     if current_user.role == "MANAGER":
         raise HTTPException(status_code=403, detail="Managers cannot sign reports")
     case, study = resolve_case_and_study(db, case_id, study_id)
-    doctor_may_edit_study(db, current_user, study)
+    doctor_may_edit_study(db, current_user, study, case)
     already_signed = study_report_status(study) == "SIGNED"
     if current_user.role == "CENTER":
         raise HTTPException(status_code=403, detail="Centre logins cannot edit reports")

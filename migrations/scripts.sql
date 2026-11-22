@@ -82,6 +82,14 @@ CREATE INDEX IF NOT EXISTS idx_studies_case_id ON studies(case_id);
 CREATE INDEX IF NOT EXISTS idx_studies_status ON studies(status);
 CREATE INDEX IF NOT EXISTS idx_studies_claimed_by ON studies(claimed_by);
 
+-- Ensure per-study reporting columns exist on new and existing installs without touching existing data
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS report_status VARCHAR(50) DEFAULT 'PENDING';
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS technique TEXT;
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS template_id VARCHAR(100);
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_at VARCHAR(50);
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_by VARCHAR(100);
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_by_name VARCHAR(255);
+
 -- 6. STUDY IMAGES TABLE (Linked Images per Study)
 CREATE TABLE IF NOT EXISTS study_images (
     id VARCHAR(100) PRIMARY KEY,
@@ -124,6 +132,8 @@ CREATE TABLE IF NOT EXISTS xray_reports (
     created_at VARCHAR(50) NOT NULL,
     metadata JSONB DEFAULT '{}'::jsonb
 );
+
+ALTER TABLE xray_reports ADD COLUMN IF NOT EXISTS is_urgent BOOLEAN DEFAULT FALSE;
 
 -- 9. DOC TEMPLATES TABLE (Master Reporting Templates)
 CREATE TABLE IF NOT EXISTS doc_templates (
@@ -380,3 +390,30 @@ CREATE TABLE IF NOT EXISTS image_annotations (
     created_at VARCHAR(50) NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_image_annotations_case_id ON image_annotations(case_id);
+
+-- ============================================================================
+-- 21. Fresh install columns and tables for performance and soft deletes
+-- ============================================================================
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS deleted_at VARCHAR(50);
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS is_urgent BOOLEAN DEFAULT FALSE;
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS is_partial BOOLEAN DEFAULT FALSE;
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS claimed_doctor_id VARCHAR(100);
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS assigned_doctor_id VARCHAR(100);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at VARCHAR(50);
+ALTER TABLE doctors ADD COLUMN IF NOT EXISTS deleted_at VARCHAR(50);
+ALTER TABLE radiology_centers ADD COLUMN IF NOT EXISTS deleted_at VARCHAR(50);
+
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS report_status VARCHAR(50) DEFAULT 'PENDING';
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS technique TEXT;
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS template_id VARCHAR(100);
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_at VARCHAR(50);
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_by VARCHAR(100);
+ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_by_name VARCHAR(255);
+ALTER TABLE xray_reports ADD COLUMN IF NOT EXISTS is_urgent BOOLEAN DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS case_assigned_doctors (
+    case_id VARCHAR(100) NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    doctor_id VARCHAR(100) NOT NULL,
+    PRIMARY KEY (case_id, doctor_id)
+);

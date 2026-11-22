@@ -13,6 +13,13 @@ logger = logging.getLogger(__name__)
 Base = declarative_base()
 
 def get_engine():
+    if settings.DATABASE_URL.startswith("sqlite"):
+        from sqlalchemy.pool import StaticPool
+        return create_engine(
+            settings.DATABASE_URL,
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
     try:
         # Try PostgreSQL connection first with robust connection pooling
         engine = create_engine(
