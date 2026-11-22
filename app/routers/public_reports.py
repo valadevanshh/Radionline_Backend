@@ -64,6 +64,11 @@ def get_public_report(token: str, response: Response, db: Session = Depends(get_
         "signedAt": study.signed_at,
     }
     modality = study.modality or cmeta.get("modality") or rmeta.get("modality") or "X-Ray"
+    amended_at = None
+    for entry in reversed(list(smeta.get("reportHistory") or [])):
+        if isinstance(entry, dict) and entry.get("event") == "PATIENT_DETAILS_EDIT" and entry.get("at"):
+            amended_at = entry.get("at")
+            break
     return {
         "center": {
             "name": (center.center_name if center else None) or case.radiology_center_name,
@@ -101,4 +106,5 @@ def get_public_report(token: str, response: Response, db: Session = Depends(get_
             "isPortable": bool(cmeta.get("isPortable") or rmeta.get("isPortable")),
         },
         "signer": signer,
+        "amendedAt": amended_at,
     }

@@ -58,11 +58,12 @@ def resolve_patient_number(db: Session, supplied: Optional[str], existing: Optio
 # Patient details a centre / admin may correct after upload. Centre, modality and
 # body parts are NOT editable here: they drive the per-study rows and billing.
 EDITABLE_CASE_FIELDS = (
-    "fullName", "age", "ageUnit", "gender", "phone",
+    "fullName", "centerPatientId", "age", "ageUnit", "gender", "phone",
     "referringPhysicianName", "clinicalNotes", "isUrgent", "isPortable", "studyDate",
 )
 FIELD_LABELS = {
-    "fullName": "Name", "age": "Age", "ageUnit": "Age unit", "gender": "Gender", "phone": "Phone",
+    "fullName": "Name", "centerPatientId": "Centre patient ID", "age": "Age", "ageUnit": "Age unit",
+    "gender": "Gender", "phone": "Phone",
     "referringPhysicianName": "Referring doctor", "clinicalNotes": "Clinical notes",
     "isUrgent": "Urgent", "isPortable": "Portable", "studyDate": "Study date",
 }
@@ -103,6 +104,7 @@ def case_details_snapshot(case: CaseDB) -> dict:
     meta = case.metadata_ or {}
     return {
         "fullName": case.full_name,
+        "centerPatientId": meta.get("centerPatientId") or "",
         "age": case.age,
         "ageUnit": meta.get("ageUnit") or "Years",
         "gender": case.gender,
@@ -165,6 +167,8 @@ def clean_case_details(raw: dict) -> dict:
             if not v:
                 raise ValueError("Patient name is required")
             v = v[:255]
+        elif k == "centerPatientId":
+            v = str(v).strip()[:40]
         elif k == "age":
             try:
                 v = int(v)
@@ -250,9 +254,20 @@ def store_added_images(case_id: str, images: Optional[list]) -> list:
     return out
 
 
-def apply_case_details(db: Session, case: CaseDB, details: dict, add_images: Optional[list] = None) -> Tuple[dict, dict, int]:
+# Patient fields that, when changed on a SIGNED study, append to metadata.reportHistory.
+_HISTORY_FIELDS = ("fullName", "age", "gender", "centerPatientId", "clinicalNotes")
+
+
+def apply_case_details(
+    db: Session,
+    case: CaseDB,
+    details: dict,
+    add_images: Optional[list] = None,
+    actor: Optional[UserDB] = None,
+) -> Tuple[dict, dict, int]:
     """Write the patient-details edit onto the case, its studies and the legacy report row.
-    Returns (before, changes, number_of_images_added). Does NOT commit."""
+    Returns (before, changes, number_of_images_added). Does NOT commit.
+    Invoice line snapshots are never modified."""
     before = case_details_snapshot(case)
     changes = changed_fields(before, details)
     stored_images = store_added_images(case.id, add_images)
@@ -270,6 +285,8 @@ def apply_case_details(db: Session, case: CaseDB, details: dict, add_images: Opt
             meta["isUrgent"] = changes["isUrgent"]
         if "isPortable" in changes:
             meta["isPortable"] = changes["isPortable"]
+        if "centerPatientId" in changes:
+            meta["centerPatientId"] = changes["centerPatientId"]
         if stored_images:
             ups = list(meta.get("uploadedImages") or [])
             snaps = list(meta.get("dicomSnapshots") or [])
@@ -301,6 +318,7 @@ def apply_case_details(db: Session, case: CaseDB, details: dict, add_images: Opt
         flag_modified(row, "metadata_")
 
     now = _now_iso()
+    history_field_changes = {k: changes[k] for k in _HISTORY_FIELDS if k in changes}
     for st in studies:
         if st.id in (changes.get("studyDates") or {}):
             smeta = dict(st.metadata_ or {})
@@ -309,7 +327,31 @@ def apply_case_details(db: Session, case: CaseDB, details: dict, add_images: Opt
             flag_modified(st, "metadata_")
         if "isUrgent" in changes:
             st.is_urgent = changes["isUrgent"]
-        if "clinicalNotes" in changes and (st.report_status or "PENDING") != "SIGNED":
+
+        # Before overwriting clinical notes on a signed study, record PATIENT_DETAILS_EDIT
+        if history_field_changes and (st.report_status or "PENDING") == "SIGNED":
+            hist_changes = {}
+            for field, new_val in history_field_changes.items():
+                if field == "clinicalNotes":
+                    old_val = st.clinical_notes if st.clinical_notes is not None else before.get("clinicalNotes")
+                else:
+                    old_val = before.get(field)
+                if old_val != new_val:
+                    hist_changes[field] = [old_val, new_val]
+            if hist_changes:
+                smeta = dict(st.metadata_ or {})
+                history = list(smeta.get("reportHistory") or [])
+                history.append({
+                    "event": "PATIENT_DETAILS_EDIT",
+                    "at": now,
+                    "by": (actor.name if actor is not None else None) or (actor.email if actor is not None else None),
+                    "changes": hist_changes,
+                })
+                smeta["reportHistory"] = history
+                st.metadata_ = smeta
+                flag_modified(st, "metadata_")
+
+        if "clinicalNotes" in changes:
             st.clinical_notes = changes["clinicalNotes"]
         if stored_images:
             existing = {r[0] for r in db.query(StudyImageDB.image_url).filter(StudyImageDB.study_id == st.id).all()}
@@ -327,6 +369,26 @@ def add_edit_note(db: Session, case: CaseDB, user: Optional[UserDB], text: str) 
     """Audit line in the case's activity thread (shown in Chat). Does NOT commit."""
     if not text:
         return
+    # Stamp `by` onto any PATIENT_DETAILS_EDIT history rows that were just appended
+    # without an actor (apply_case_details callers may omit the optional actor arg).
+    if user is not None:
+        by_name = user.name or user.email
+        for st in db.query(StudyDB).filter(StudyDB.case_id == case.id).all():
+            smeta = dict(st.metadata_ or {})
+            history = list(smeta.get("reportHistory") or [])
+            changed = False
+            for entry in history:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("event") == "PATIENT_DETAILS_EDIT"
+                    and not entry.get("by")
+                ):
+                    entry["by"] = by_name
+                    changed = True
+            if changed:
+                smeta["reportHistory"] = history
+                st.metadata_ = smeta
+                flag_modified(st, "metadata_")
     studies = db.query(StudyDB.id).filter(StudyDB.case_id == case.id).first()
     db.add(ReportCommentDB(
         case_id=case.id,

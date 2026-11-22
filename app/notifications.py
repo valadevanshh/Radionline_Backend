@@ -2,8 +2,8 @@
 
 Used for:
   * CASE_REASSIGNED -> the doctor a case was reassigned to
-  * CASE_MESSAGE    -> a new Case Activity comment: the case's center user(s),
-                       every Super Admin and Manager, and the assigned doctor(s)
+  * CASE_MESSAGE    -> a new Case Activity comment: the case's center user(s)
+                       and the assigned doctor(s)
 The sender is never notified. Notification failures never break the action that
 triggered them (they are logged and skipped).
 """
@@ -137,7 +137,8 @@ def create_for_users(
     link: Optional[str],
     actor: Optional[UserDB],
 ) -> List[dict]:
-    """Persist one notification per recipient (deduplicated, sender excluded) and commit."""
+    """Persist one notification per recipient (deduplicated, sender excluded) and commit.
+    Skips a recipient who already has an UNREAD notification with the same kind + case_id."""
     actor_id = actor.id if actor is not None else None
     seen = set()
     rows: List[UserNotificationDB] = []
@@ -146,6 +147,19 @@ def create_for_users(
         if uid is None or uid in seen or (actor_id is not None and uid == actor_id):
             continue
         seen.add(uid)
+        if case_id:
+            already = (
+                db.query(UserNotificationDB.id)
+                .filter(
+                    UserNotificationDB.user_id == uid,
+                    UserNotificationDB.kind == kind,
+                    UserNotificationDB.case_id == case_id,
+                    UserNotificationDB.read_at.is_(None),
+                )
+                .first()
+            )
+            if already:
+                continue
         row = UserNotificationDB(
             user_id=uid,
             kind=kind,
@@ -213,10 +227,10 @@ async def notify_case_reassigned(
 
 
 async def notify_report_updated(db: Session, case: CaseDB, actor: UserDB, body_part: str) -> List[dict]:
-    """Tell the centre and every Super Admin that a signed report was edited."""
+    """Tell the case's centre users that a signed report was edited (not Super Admins)."""
     who = actor.name or "Someone"
     part = (body_part or "study").strip()
-    recipients = center_user_ids(db, case.radiology_center_id) + super_admin_user_ids(db)
+    recipients = center_user_ids(db, case.radiology_center_id)
     if actor.id in recipients:
         recipients = [i for i in recipients if i != actor.id]
     return await notify(
@@ -234,9 +248,10 @@ async def notify_report_updated(db: Session, case: CaseDB, actor: UserDB, body_p
 async def notify_case_message(
     db: Session, case: CaseDB, doctor_refs: Iterable[str], actor: UserDB, text: str
 ) -> List[dict]:
+    # Keep the bell quiet: only the case centre and assigned doctor(s).
+    # Super Admin / Manager still get APPROVAL_* and REPORT_UPDATED for admin work.
     recipients: List[int] = []
     recipients += center_user_ids(db, case.radiology_center_id)
-    recipients += admin_user_ids(db)
     recipients += doctor_user_ids(db, doctor_refs)
     who = actor.name or "Someone"
     role = ROLE_LABELS.get(actor.role or "", actor.role or "")

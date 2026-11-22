@@ -1710,6 +1710,7 @@ async def reject_report(report_id: str, req: RejectReportRequest, db: Session = 
 
 class CaseDetailsUpdate(BaseModel):
     fullName: Optional[str] = None
+    centerPatientId: Optional[str] = None
     age: Optional[int] = None
     ageUnit: Optional[str] = None
     gender: Optional[str] = None
@@ -1733,9 +1734,12 @@ def _report_item(db: Session, case_id: str) -> Optional[dict]:
         from app.routers.study_reports import case_studies_ordered, enrich_case_item
     rep = db.query(ReportDB).filter(ReportDB.id == case_id).first()
     case = db.query(CaseDB).filter(CaseDB.id == case_id).first()
-    if not rep:
+    if not case and not rep:
         return None
-    item = db_to_schema(rep)
+    if rep:
+        item = db_to_schema(rep)
+    else:
+        item = case_to_schema(case)
     if case:
         item = enrich_case_item(item, case, case_studies_ordered(db, case_id))
     return item
