@@ -1058,7 +1058,8 @@ COMPLETED_LOCK_DETAIL = "This report is completed. Patient and report details ca
 
 
 def _is_completed_locked(case, report=None) -> bool:
-    """t81: a Completed case (or legacy report row) is read-only for centre and doctor logins."""
+    """Completed case (or legacy report row) is read-only for doctor logins.
+    Centre edits on Completed cases are allowed via PATCH and go to Super Admin approval."""
     if case is not None and (case.status or "") == "Completed":
         return True
     if report is not None and (getattr(report, "status", None) or "") == "Completed":
@@ -1090,7 +1091,7 @@ async def save_report(
         # t83: prepaid centre must have at least one report charge in its wallet
         from app.routers.wallet import assert_can_upload
         assert_can_upload(db, report_in.radiologyCenterId)
-    if not is_new and role in ("CENTER", "DOCTOR") and _is_completed_locked(existing_case, existing_report):
+    if not is_new and role == "DOCTOR" and _is_completed_locked(existing_case, existing_report):
         raise HTTPException(status_code=403, detail=COMPLETED_LOCK_DETAIL)
     if role == "CENTER":
         access_svc.require_center_perm(db, current_user, report_in.radiologyCenterId, "reports", "write")
@@ -1766,7 +1767,8 @@ async def update_case_details(
     if not case:
         raise HTTPException(status_code=404, detail="Patient record not found")
     role = current_user.role
-    if role in ("CENTER", "DOCTOR") and _is_completed_locked(case):
+    # Doctors cannot edit Completed cases; centre can (staged for Super Admin approval).
+    if role == "DOCTOR" and _is_completed_locked(case):
         raise HTTPException(status_code=403, detail=COMPLETED_LOCK_DETAIL)
     if role == "CENTER":
         access_svc.require_center_perm(db, current_user, case.radiology_center_id, "reports", "write")
