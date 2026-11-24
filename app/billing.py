@@ -269,9 +269,9 @@ def create_billing_on_sign_off(
         return pair
 
     # Doctor payout attribution is PER STUDY: each study's line goes to the doctor
-    # who signed that study (signed_by, else claimed_by), priced by the study's
-    # index in the case (same study_index as the center line). Case-level
-    # metadata is only a fallback for legacy studies with no claim/sign info.
+    # who signed that study (signed_by, else claimed_by). Pricing also starts
+    # again at the first-unit rate for every study. Case-level metadata is only
+    # a fallback for legacy studies with no claim/sign info.
     meta = case.metadata_ or {}
     fallback_id = meta.get("claimedByDoctorId") or meta.get("assignedDoctorId")
     fallback_name = meta.get("claimedByDoctorName") or meta.get("assignedDoctorName")
@@ -324,21 +324,22 @@ def create_billing_on_sign_off(
     doctor_lines_created = []
     doctor_attribution = []
     doctor_total = 0
+    center_total_added = 0
     n = len(studies)
-    # Price each explicit view in study order. The first view of the case uses
-    # the first-unit rate; every later view uses the additional rate. One line
-    # is still written per study so reassign/recheck stay one payout per study.
+    # Price each study independently. The first view of a study uses the
+    # first-unit rate; every later view in that study uses the additional rate.
+    # Every study in a case starts again at the first-unit rate. One line is
+    # still written per study so reassign/recheck stay one payout per study.
     priced = [(study, _study_view_labels(study)) for study in studies]
     total_views = sum(len(labels) for _study, labels in priced)
-    view_cursor = 1
 
     for idx, (study, labels) in enumerate(priced, start=1):
         n_views = len(labels)
         doctor_id, doctor_name = _study_doctor(study)
         pay_first, pay_additional = _payout_for(doctor_id)
-        c_amt = sum(rates.center_amount(view_cursor + offset) for offset in range(n_views))
-        d_amt = sum(_unit_amount(view_cursor + offset, pay_first, pay_additional) for offset in range(n_views))
-        view_cursor += n_views
+        c_amt = sum(rates.center_amount(1 + offset) for offset in range(n_views))
+        d_amt = sum(_unit_amount(1 + offset, pay_first, pay_additional) for offset in range(n_views))
+        center_total_added += c_amt
         doctor_inv = _doctor_inv(doctor_id, doctor_name) if doctor_id else None
         # Line ids are VARCHAR(100). study.id already contains case_id, so long body-part
         # names overflowed (500 on sign, report not saved). Ids that fit stay byte-identical.
@@ -422,7 +423,7 @@ def create_billing_on_sign_off(
         "centerInvoiceId": center_inv.id,
         "doctorInvoiceId": first_doctor_inv.id if first_doctor_inv else None,
         "doctorInvoiceIds": [inv.id for inv in doctor_invs.values()],
-        "centerTotalAdded": rates.center_total(total_views),
+        "centerTotalAdded": center_total_added,
         "rates": rates.as_dict(),
         "doctorTotalAdded": doctor_total,
         "centerLineIds": center_lines_created,
@@ -812,13 +813,20 @@ def preview_view_count_deltas(db: Session) -> List[dict]:
                 continue
             studies = billing_ordered_studies(db, case_id)
             rates = rates_for_center(db, case.radiology_center_id)
-            amount_for = rates.center_amount if inv.party_type == "center" else rates.doctor_amount
-            cursor = 1
+            doctor_by_study = {li.study_id: li.doctor_id for li in case_lines}
             expected = {}
             for study in studies:
                 n_views = len(_study_view_labels(study))
-                expected[study.id] = sum(amount_for(cursor + offset) for offset in range(n_views))
-                cursor += n_views
+                if inv.party_type == "center":
+                    expected[study.id] = rates.center_total(n_views)
+                else:
+                    pay_first, pay_additional = doctor_payout_pair(
+                        db, doctor_by_study.get(study.id), case.radiology_center_id
+                    )
+                    expected[study.id] = sum(
+                        _unit_amount(1 + offset, pay_first, pay_additional)
+                        for offset in range(n_views)
+                    )
             for li in case_lines:
                 exp = expected.get(li.study_id)
                 if exp is None or int(li.amount or 0) == int(exp):
@@ -1084,10 +1092,11 @@ def _unit_amount(index_one_based: int, first: int, additional: int) -> int:
     return first if index_one_based <= 1 else additional
 
 
-def _reissue_amount(db: Session, case, study_lines, idx: int) -> int:
+def _reissue_amount(db: Session, case, study_lines, study, doctor_id: Optional[str] = None) -> int:
     """Payout for a re-signed (reassigned) study: the amount the study's original
     payout was billed at, so a case billed before a rate change stays on the old
-    rate. Falls back to the centre's current rate when no original line exists."""
+    rate. Falls back to per-study pricing (first + additional * (n_views - 1))
+    from doctor_payout_pair when no original line exists."""
     originals = sorted(
         (li for li in study_lines
          if int(li.amount or 0) > 0 and not getattr(li, "offsets_line_item_id", None)),
@@ -1095,7 +1104,13 @@ def _reissue_amount(db: Session, case, study_lines, idx: int) -> int:
     )
     if originals:
         return int(originals[0].unit_amount or originals[0].amount or 0)
-    return rates_for_center(db, case.radiology_center_id if case else None).doctor_amount(idx)
+    n_views = len(_study_view_labels(study)) if study is not None else 1
+    first, additional = doctor_payout_pair(
+        db, doctor_id, case.radiology_center_id if case else None,
+    )
+    if n_views <= 1:
+        return int(first)
+    return int(first) + int(additional) * (n_views - 1)
 
 
 def ensure_doctor_payout_for_signer(
@@ -1200,7 +1215,7 @@ def ensure_doctor_payout_for_signer(
         c_line = center_lines.get(study.id)
         if c_line and not doctor_inv.linked_invoice_id:
             doctor_inv.linked_invoice_id = c_line.invoice_id
-        amt = _reissue_amount(db, case, study_lines, idx)
+        amt = _reissue_amount(db, case, study_lines, study, doctor_id=doctor_id)
         prior = sorted(
             (li for li in study_lines
              if int(li.amount or 0) > 0 and not getattr(li, "offsets_line_item_id", None)),

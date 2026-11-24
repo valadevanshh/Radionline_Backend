@@ -301,6 +301,13 @@ add_images(combo["studies"][1]["id"], 3)
 signed = sign_all(ADA, combo)
 check("combo billing viewCount is 3", (signed or {}).get("billing", {}).get("viewCount") == 3, signed)
 
+# Two multi-view studies: each study restarts at full_rate.
+dual = upload(north, ADA, "FAKE PATIENT DUAL", [
+    {"bodyPart": "LEG", "views": ["AP", "LATERAL"], "images": [], "studyDate": "07-11-2026"},
+    {"bodyPart": "SHOULDER", "views": ["AP", "LATERAL"], "images": [], "studyDate": "07-11-2026"},
+])
+sign_all(ADA, dual)
+
 # Custom rate card: 2 views => first + additional, not 2x first.
 rated_case = upload(rated, ADA, "FAKE PATIENT RATED", [{
     "bodyPart": "KNEE",
@@ -320,7 +327,10 @@ if inv:
     plain_line = line_for(inv, "FAKE PATIENT PLAIN")
     combo_line_chest = None
     combo_line_spine = None
+    dual_lines = []
     for li in inv["lineItems"]:
+        if li["patientName"] == "FAKE PATIENT DUAL":
+            dual_lines.append(li)
         if li["patientName"] != "FAKE PATIENT COMBO":
             continue
         if "SUPINE" in (li.get("bodyPart") or ""):
@@ -333,7 +343,12 @@ if inv:
     check("historical AP/LATERAL is 45", hist_line and hist_line["amount"] == 45, hist_line)
     check("missing views ignore 5 files", plain_line and plain_line["amount"] == 30 and plain_line["quantity"] == 1, plain_line)
     check("AP SUPINE priced once", combo_line_chest and combo_line_chest["amount"] == 30, combo_line_chest)
-    check("second study two views are additional rates", combo_line_spine and combo_line_spine["amount"] == 30, combo_line_spine)
+    check("second study restarts at full+additional", combo_line_spine and combo_line_spine["amount"] == 45, combo_line_spine)
+    check(
+        "leg+shoulder each restart at full+additional",
+        len(dual_lines) == 2 and all(li["amount"] == 45 for li in dual_lines) and sum(li["amount"] for li in dual_lines) == 90,
+        dual_lines,
+    )
     check("custom tariff 40+7", rated_line and rated_line["amount"] == 47, rated_line)
 
 north_inv = center_invoice_for(north)
@@ -343,6 +358,12 @@ if north_inv:
     totals_consistent(north_inv, "north centre")
     check("north one-view centre charge 30", line_for(north_inv, "FAKE PATIENT ONE")["amount"] == 30)
     check("north two-view centre charge 45", line_for(north_inv, "FAKE PATIENT TWO")["amount"] == 45)
+    dual_centre = [li for li in north_inv["lineItems"] if li["patientName"] == "FAKE PATIENT DUAL"]
+    check(
+        "leg+shoulder centre 2*(full+additional)",
+        len(dual_centre) == 2 and all(li["amount"] == 45 for li in dual_centre) and sum(li["amount"] for li in dual_centre) == 90,
+        dual_centre,
+    )
 if rated_inv:
     check("rated centre 50+9", line_for(rated_inv, "FAKE PATIENT RATED")["amount"] == 59, rated_inv)
 
