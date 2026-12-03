@@ -408,9 +408,10 @@ def get_invoice(
     rc = billing_svc.recheck_lines(lines)
     data["recheckLines"] = [billing_svc.line_item_to_dict(li) for li in rc]
     data["recheckAmount"] = sum(-int(li.amount or 0) for li in rc)
-    shown = billing_svc.counted_lines(inv, lines)
+    shown = billing_svc.visible_invoice_lines(inv, lines)
     data["lineItems"] = [billing_svc.line_item_to_dict(li) for li in shown]
     data["byDay"] = billing_svc.group_lines_by_day(shown)
+    data["dueTotal"] = sum(int(li.amount or 0) for li in billing_svc.counted_lines(inv, lines))
     if inv.party_type == "doctor":
         data["byCenter"] = billing_svc.group_lines_by_center(shown)
     return data

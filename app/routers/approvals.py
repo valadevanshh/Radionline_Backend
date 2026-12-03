@@ -495,7 +495,10 @@ async def _apply_approved(appr: PendingApprovalDB, p: dict, db: Session, reviewe
             frozen = at.startswith("FREEZE") and not at.startswith("UNFREEZE")
             if "frozen" in p:
                 frozen = bool(p.get("frozen"))
-            set_center_frozen(db, eid, frozen, actor=reviewer, approval_id=appr.id)
+            set_center_frozen(
+                db, eid, frozen, actor=reviewer, approval_id=appr.id,
+                reason=p.get("reason"), note=p.get("note"),
+            )
             return {"event": "CENTER_FROZEN" if frozen else "CENTER_UNFROZEN", "centerId": eid}
         if at.startswith("DELETE"):
             try:
@@ -732,6 +735,37 @@ def _apply_case_action(action_type: str, entity_id: Optional[str], p: dict, db: 
     except ImportError:
         from app import storage as file_storage
 
+    # Re-check prepaid wallet + freeze on approval (balance/state may have changed).
+    if c is None:
+        try:
+            from app.routers.wallet import assert_can_upload
+            from app.postpaid import assert_center_not_frozen_for_upload
+        except ImportError:
+            from app.routers.wallet import assert_can_upload
+            from app.postpaid import assert_center_not_frozen_for_upload
+        bps = body_parts if isinstance(body_parts, list) else [body_part_str]
+        study_uploads = p.get("studyUploads") or []
+        study_list = []
+        if study_uploads:
+            for su in study_uploads:
+                if isinstance(su, dict):
+                    study_list.append((su.get("bodyPart") or "", None, su.get("views")))
+                else:
+                    study_list.append((
+                        getattr(su, "bodyPart", None) or "",
+                        None,
+                        getattr(su, "views", None),
+                    ))
+        else:
+            study_list = [(bp, None, None) for bp in bps]
+        center_id = p.get("radiologyCenterId") or "center-1"
+        assert_center_not_frozen_for_upload(db, center_id)
+        assert_can_upload(
+            db,
+            center_id,
+            studies=study_list or [("CHEST", None, None)],
+        )
+
     uploaded_images = file_storage.materialize_media_list(
         p.get("uploadedImages", []),
         category="cases",
@@ -789,7 +823,12 @@ def _apply_case_action(action_type: str, entity_id: Optional[str], p: dict, db: 
             metadata_=meta,
         )
         db.add(c)
-        
+        try:
+            from app.routers.wallet import stamp_billing_mode_at_upload
+        except ImportError:
+            from app.routers.wallet import stamp_billing_mode_at_upload
+        stamp_billing_mode_at_upload(db, c)
+
         case_modality = _resolve_case_modality(p)
         st = StudyDB(
             id=case_id,
@@ -838,8 +877,11 @@ def _apply_case_action(action_type: str, entity_id: Optional[str], p: dict, db: 
         c.status = p.get("status", c.status)
         c.is_urgent = is_urg
         c.study_date = p.get("studyDate", c.study_date)
+        prev_mode = (c.metadata_ or {}).get("billingModeAtUpload")
+        if prev_mode:
+            meta["billingModeAtUpload"] = prev_mode
         c.metadata_ = meta
-        
+
         st = db.query(StudyDB).filter(StudyDB.case_id == case_id).first()
         if st:
             st.body_part = body_part_str

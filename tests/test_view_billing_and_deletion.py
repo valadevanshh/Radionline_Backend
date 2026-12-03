@@ -492,7 +492,15 @@ check("paid patient still hidden from my-work", all(
     i["id"] != paid_case["id"] for i in c.get("/api/reports/my-work", headers=CARA).json()["items"]
 ))
 db = SessionLocal()
-paid_lines = db.query(InvoiceLineItemDB).filter(InvoiceLineItemDB.patient_name == "FAKE PATIENT PAID").all()
+# Only the paid (doctor) invoice is immutable; open centre invoices still exclude the deleted case.
+paid_lines = (
+    db.query(InvoiceLineItemDB)
+    .filter(
+        InvoiceLineItemDB.patient_name == "FAKE PATIENT PAID",
+        InvoiceLineItemDB.invoice_id == cara_inv["id"],
+    )
+    .all()
+)
 check("paid lines not marked excluded", all((li.status or "ACTIVE") != "EXCLUDED_DELETED" for li in paid_lines), [li.status for li in paid_lines])
 # View-delta preview must not change the paid total.
 before_delta = int(db.query(InvoiceDB).filter(InvoiceDB.id == cara_inv["id"]).one().total_amount)

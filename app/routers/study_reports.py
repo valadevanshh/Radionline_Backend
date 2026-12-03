@@ -545,12 +545,11 @@ async def finalize_case_if_complete(db: Session, case: CaseDB, studies: list) ->
     if not billing_svc.case_already_billed(db, case.id):
         try:
             with db.begin_nested():
+                # Prepaid debit + PREPAID_WALLET centre lines happen inside create_billing.
                 out["billing"] = billing_svc.create_billing_on_sign_off(db, case_id=case.id)
-                # t83: prepaid centre - debit the wallet by the centre charge just billed
                 _b = out["billing"] or {}
-                if _b.get("centerTotalAdded"):
-                    from app.routers.wallet import debit_for_case
-                    out["wallet"] = debit_for_case(db, case.id, case.radiology_center_id, int(_b["centerTotalAdded"]))
+                if _b.get("wallet"):
+                    out["wallet"] = _b["wallet"]
         except ValueError as be:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(be))
         except Exception as be:

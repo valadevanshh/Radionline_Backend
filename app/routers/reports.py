@@ -980,8 +980,37 @@ def get_reports(
 
     items = _load_case_items(cases, db)
 
+    # Frozen centre list: strip report content so findings never leave the API.
+    centre_frozen = False
+    if getattr(current_user, "role", None) == "CENTER":
+        try:
+            from app.postpaid import center_is_frozen, ensure_postpaid_columns
+        except ImportError:
+            from app.postpaid import center_is_frozen, ensure_postpaid_columns
+        try:
+            ensure_postpaid_columns()
+            cid = getattr(current_user, "center_id", None) or (current_user.metadata_ or {}).get("centerId")
+            if not cid:
+                try:
+                    cid = access_svc.session_dict(db, current_user).get("centerId")
+                except Exception:
+                    cid = None
+            if cid:
+                center = db.query(CenterDB).filter(CenterDB.id == cid).first()
+                if center is not None and center_is_frozen(center):
+                    centre_frozen = True
+                    for it in items:
+                        it["findings"] = None
+                        it["impression"] = None
+                        it["reportsByBodyPart"] = None
+                        it["impressionsByBodyPart"] = None
+                        it["docContent"] = None
+                        it["centreFrozen"] = True
+        except Exception:
+            logger.exception("frozen centre list blanking failed")
+
     if q_page is not None:
-        return {
+        out = {
             "items": items,
             "total": total,
             "page": q_page,
@@ -989,6 +1018,9 @@ def get_reports(
             "totalPages": math.ceil(total / eff_page_size) if eff_page_size else 1,
             "total_pages": math.ceil(total / eff_page_size) if eff_page_size else 1,
         }
+        if centre_frozen:
+            out["centreFrozen"] = True
+        return out
     return items
 
 @router.get("/{report_id}")
@@ -1021,6 +1053,12 @@ def get_report(
     if case:
         if not _can_access_case(db, current_user, case):
             raise HTTPException(status_code=403, detail="Access denied to patient report")
+        if current_user.role == "CENTER":
+            try:
+                from app.postpaid import assert_center_user_may_view_reports
+            except ImportError:
+                from app.postpaid import assert_center_user_may_view_reports
+            assert_center_user_may_view_reports(db, current_user, case.radiology_center_id)
     else:
         # Check ReportDB directly if no CaseDB row exists
         rep = db.query(ReportDB).filter(ReportDB.id == report_id).first()
@@ -1029,6 +1067,11 @@ def get_report(
         if current_user.role == "CENTER":
             if not access_svc.has_center_perm(db, current_user, rep.radiology_center_id, "reports", "read"):
                 raise HTTPException(status_code=403, detail="Access denied to patient report")
+            try:
+                from app.postpaid import assert_center_user_may_view_reports
+            except ImportError:
+                from app.postpaid import assert_center_user_may_view_reports
+            assert_center_user_may_view_reports(db, current_user, rep.radiology_center_id)
         elif current_user.role == "DOCTOR":
             identity_keys = _doctor_claim_identity_keys(db, current_user)
             rmeta = rep.metadata_ or {}
@@ -1087,10 +1130,6 @@ async def save_report(
         existing_report = db.query(ReportDB).filter(ReportDB.id == report_in.id).first()
     is_new = existing_case is None and existing_report is None
     role = current_user.role
-    if is_new and role in ("CENTER", "MANAGER"):
-        # t83: prepaid centre must have at least one report charge in its wallet
-        from app.routers.wallet import assert_can_upload
-        assert_can_upload(db, report_in.radiologyCenterId)
     if not is_new and role == "DOCTOR" and _is_completed_locked(existing_case, existing_report):
         raise HTTPException(status_code=403, detail=COMPLETED_LOCK_DETAIL)
     if role == "CENTER":
@@ -1111,6 +1150,26 @@ async def save_report(
     elif role == "MANAGER":
         if not is_new:
             raise HTTPException(status_code=403, detail="Managers edit patient records with the Edit action (Super Admin approval)")
+        # Wallet check before staging (approval path re-checks on apply).
+        try:
+            from app.routers.wallet import assert_can_upload
+        except ImportError:
+            from app.routers.wallet import assert_can_upload
+        study_list = []
+        for su in (getattr(report_in, "studyUploads", None) or []):
+            study_list.append((
+                (getattr(su, "bodyPart", None) or "").strip(),
+                None,
+                getattr(su, "views", None),
+            ))
+        if not study_list:
+            study_list = [(bp, None, None) for bp in (report_in.bodyParts or ["CHEST PA/AP"])]
+        try:
+            from app.postpaid import assert_center_not_frozen_for_upload
+        except ImportError:
+            from app.postpaid import assert_center_not_frozen_for_upload
+        assert_center_not_frozen_for_upload(db, report_in.radiologyCenterId)
+        assert_can_upload(db, report_in.radiologyCenterId, studies=study_list)
         try:
             from app.routers.approvals import create_pending_approval, announce_pending_approval, pending_response
         except ImportError:
@@ -1224,6 +1283,21 @@ async def save_report_core(report_in: ReportCreate, db: Session):
         )
         study_image_map = [(bp, list(uploaded_images), None) for bp in body_parts_resolved]
 
+    is_new_upload = prior_case is None and prior_report is None
+    if is_new_upload:
+        # Prepaid wallet guard: every role including SUPER_ADMIN. Balance must cover
+        # this upload's estimated charge + already-uploaded unbilled cases.
+        try:
+            from app.routers.wallet import assert_can_upload
+        except ImportError:
+            from app.routers.wallet import assert_can_upload
+        try:
+            from app.postpaid import assert_center_not_frozen_for_upload
+        except ImportError:
+            from app.postpaid import assert_center_not_frozen_for_upload
+        assert_center_not_frozen_for_upload(db, report_in.radiologyCenterId)
+        assert_can_upload(db, report_in.radiologyCenterId, studies=study_image_map or [("CHEST", None, None)])
+
     clinical_history_images = file_storage.materialize_media_list(
         getattr(report_in, "clinicalHistoryImages", None),
         category="cases",
@@ -1302,6 +1376,11 @@ async def save_report_core(report_in: ReportCreate, db: Session):
             claimed_doctor_id=report_in.claimedByDoctorId,
         )
         db.add(case_obj)
+        try:
+            from app.routers.wallet import stamp_billing_mode_at_upload
+        except ImportError:
+            from app.routers.wallet import stamp_billing_mode_at_upload
+        stamp_billing_mode_at_upload(db, case_obj)
     else:
         case_obj.patient_number = report_in.patientNumber
         case_obj.full_name = report_in.fullName
@@ -1320,6 +1399,10 @@ async def save_report_core(report_in: ReportCreate, db: Session):
         case_obj.study_date = report_in.studyDate
         if not _cpid and (case_obj.metadata_ or {}).get("centerPatientId"):
             meta_payload["centerPatientId"] = case_obj.metadata_["centerPatientId"]
+        # Preserve billingModeAtUpload stamped at original create.
+        prev_mode = (case_obj.metadata_ or {}).get("billingModeAtUpload")
+        if prev_mode:
+            meta_payload["billingModeAtUpload"] = prev_mode
         case_obj.metadata_ = meta_payload
 
     db.commit()

@@ -186,30 +186,80 @@ def set_doctor_frozen(db: Session, doctor_id: str, frozen: bool, actor=None, app
     return after
 
 
-def set_center_frozen(db: Session, center_id: str, frozen: bool, actor=None, approval_id: Optional[str] = None) -> dict:
+def set_center_frozen(
+    db: Session,
+    center_id: str,
+    frozen: bool,
+    actor=None,
+    approval_id: Optional[str] = None,
+    *,
+    reason: Optional[str] = None,
+    note: Optional[str] = None,
+    frozen_type: Optional[str] = None,
+) -> dict:
     try:
         from app.models import CenterDB
         from app.soft_delete import is_deleted
+        from app.postpaid import (
+            apply_center_freeze, apply_center_unfreeze, center_is_frozen,
+            FROZEN_MANUAL, notify_center, KIND_CENTRE_FROZEN, KIND_CENTRE_UNFROZEN,
+            ensure_postpaid_columns,
+        )
     except ImportError:
         from app.models import CenterDB
         from app.soft_delete import is_deleted
+        from app.postpaid import (
+            apply_center_freeze, apply_center_unfreeze, center_is_frozen,
+            FROZEN_MANUAL, notify_center, KIND_CENTRE_FROZEN, KIND_CENTRE_UNFROZEN,
+            ensure_postpaid_columns,
+        )
 
+    ensure_postpaid_columns()
     center = db.query(CenterDB).filter(CenterDB.id == center_id).first()
     if not center or is_deleted(center):
         raise LookupError("Centre not found")
-    before = snapshot_center_row(center)
-    if frozen:
-        mark_frozen(center)
-        action = "FREEZE"
-    else:
-        clear_frozen(center)
-        action = "UNFREEZE"
-    after = snapshot_center_row(center)
-    write_audit(
-        db, actor=actor, entity_type="center", entity_id=center_id, action=action,
-        before=before, after=after, approval_id=approval_id,
+    actor_name = (
+        (getattr(actor, "name", None) or getattr(actor, "email", None) or "Super Admin")
+        if actor is not None else "system"
     )
+    if frozen:
+        if not (reason or "").strip():
+            raise ValueError("reason is required to freeze a centre")
+        apply_center_freeze(
+            db, center,
+            reason=(reason or "").strip(),
+            frozen_type=(frozen_type or FROZEN_MANUAL),
+            frozen_by=str(actor_name)[:255],
+            actor=actor,
+            approval_id=approval_id,
+            commit=False,
+        )
+        notify_center(
+            db, center_id,
+            kind=KIND_CENTRE_FROZEN,
+            title="Centre frozen",
+            body=(reason or "").strip(),
+            actor=actor,
+        )
+    else:
+        apply_center_unfreeze(
+            db, center, note=note, actor=actor, approval_id=approval_id, commit=False,
+        )
+        notify_center(
+            db, center_id,
+            kind=KIND_CENTRE_UNFROZEN,
+            title="Centre activated",
+            body=(note or "Your centre has been activated by the Super Admin."),
+            actor=actor,
+        )
     db.commit()
+    after = snapshot_center_row(center) or {}
+    after.update({
+        "isFrozen": center_is_frozen(center),
+        "frozenReason": getattr(center, "frozen_reason", None),
+        "frozenType": getattr(center, "frozen_type", None),
+        "frozenBy": getattr(center, "frozen_by", None),
+    })
     return after
 
 

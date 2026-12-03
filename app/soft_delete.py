@@ -201,10 +201,13 @@ def soft_delete_case(db: Session, case_id: str) -> dict:
     except ImportError:
         from app.models import CaseDB, ReportDB
 
-    counts = {"cases": 0, "xray_reports": 0}
+    counts = {"cases": 0, "xray_reports": 0, "wallet": None}
     case = db.query(CaseDB).filter(CaseDB.id == case_id).first()
     if case and not is_deleted(case):
         mark_deleted(case)
+        # autoflush=False: make deleted_at visible to sync_open_invoice_deletions
+        # (hidden_patient_case_ids) before invoice exclusion runs.
+        db.flush()
         counts["cases"] = 1
     legacy = db.query(ReportDB).filter(ReportDB.id == case_id).first()
     if legacy is not None and hasattr(legacy, "deleted_at"):
@@ -217,6 +220,35 @@ def soft_delete_case(db: Session, case_id: str) -> dict:
         except ImportError:
             from app.billing import exclude_case_from_open_invoices
         exclude_case_from_open_invoices(db, case_id)
+        # Prepaid: refund wallet CHARGE when present and not yet refunded.
+        try:
+            from app.routers.wallet import refund_for_case
+        except ImportError:
+            from app.routers.wallet import refund_for_case
+        counts["wallet"] = refund_for_case(db, case_id, case.radiology_center_id)
+    return counts
+
+
+def soft_restore_case(db: Session, case_id: str) -> dict:
+    """Clear deletion on a case and re-charge the prepaid wallet if a refund was issued."""
+    try:
+        from app.models import CaseDB
+    except ImportError:
+        from app.models import CaseDB
+
+    counts = {"cases": 0, "wallet": None}
+    case = db.query(CaseDB).filter(CaseDB.id == case_id).first()
+    if case is None:
+        return counts
+    if is_deleted(case):
+        clear_deleted(case)
+        db.flush()
+        counts["cases"] = 1
+    try:
+        from app.routers.wallet import recharge_restored_case
+    except ImportError:
+        from app.routers.wallet import recharge_restored_case
+    counts["wallet"] = recharge_restored_case(db, case_id, case.radiology_center_id)
     return counts
 
 
@@ -245,7 +277,9 @@ def user_may_login(db: Session, user) -> bool:
         if not link_ids:
             return False
         centers = db.query(CenterDB).filter(CenterDB.id.in_(link_ids)).all()
-        return any(center_is_usable(c) for c in centers)
+        # Frozen centres may still log in (to pay invoices / view wallet). Block only
+        # when every linked centre is soft-deleted.
+        return any(c is not None and not is_deleted(c) for c in centers)
 
     if user.role == "DOCTOR":
         doc_id = (user.metadata_ or {}).get("doctorId")

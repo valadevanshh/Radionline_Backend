@@ -1,6 +1,10 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
+
+logger = logging.getLogger(__name__)
 
 try:
     from app.database import get_db
@@ -80,10 +84,25 @@ def _session_user(db: Session, user: UserDB) -> dict:
             from app import access as access_svc
         except ImportError:
             from app import access as access_svc
-        return access_svc.session_dict(db, user)
+        data = access_svc.session_dict(db, user)
     except Exception:
         db.rollback()
         return user_public_dict(user)
+    # Attach postpaid due / freeze for centre logins (banner + Pay now).
+    if user.role == "CENTER":
+        try:
+            from app.postpaid import enforce_postpaid_rules, postpaid_due_summary
+        except ImportError:
+            from app.postpaid import enforce_postpaid_rules, postpaid_due_summary
+        try:
+            enforce_postpaid_rules(db)
+            cid = data.get("centerId")
+            if cid:
+                data["postpaidDue"] = postpaid_due_summary(db, cid)
+        except Exception:
+            logger.exception("postpaidDue attach failed for centre login user_id=%s", getattr(user, "id", None))
+            db.rollback()
+    return data
 
 
 @router.get("/me")

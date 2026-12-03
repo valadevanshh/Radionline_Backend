@@ -139,7 +139,7 @@ check("A (centres no delete) DELETE centre 403", c.delete(f"/api/centers/{center
 check("B (no centres write) edit centre 403", c.post("/api/centers", headers=B, json={"id": center_id, "centerName": "B", "email": "a@b.c", "contactNumber": "1"}).status_code == 403)
 
 # --- 5: reject
-r = c.put(f"/api/centers/{center_id}/freeze", headers=A, json={"frozen": True})
+r = c.put(f"/api/centers/{center_id}/freeze", headers=A, json={"frozen": True, "reason": "Manager freeze request"})
 check("A freeze centre -> 202", r.status_code == 202, r.text)
 appr_f = r.json()["approval"]["id"]
 r = c.post(f"/api/approvals/{appr_f}/reject", headers=SA, json={"reason": "Not now"})

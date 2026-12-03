@@ -119,6 +119,28 @@ try:
 except Exception as e:
     logger.warning(f"Centre access / image annotation table ensure skipped: {e}")
 
+# Schema ensures at startup only (never ALTER/CREATE INDEX inside a request).
+try:
+    from app.postpaid import ensure_postpaid_columns, start_daily_scheduler
+except ImportError:
+    from app.postpaid import ensure_postpaid_columns, start_daily_scheduler
+try:
+    from app.routers.wallet import ensure_wallet_tables
+except ImportError:
+    from app.routers.wallet import ensure_wallet_tables
+try:
+    ensure_postpaid_columns()  # no bind — sets module _ensured
+except Exception as e:
+    logger.warning(f"Postpaid columns ensure skipped: {e}")
+try:
+    ensure_wallet_tables()  # no bind — sets module _ensured
+except Exception as e:
+    logger.warning(f"Wallet tables ensure skipped: {e}")
+try:
+    start_daily_scheduler()
+except Exception as e:
+    logger.warning(f"Postpaid daily scheduler skipped: {e}")
+
 
 # Mount Routers
 app.include_router(auth.router, prefix=settings.API_PREFIX)

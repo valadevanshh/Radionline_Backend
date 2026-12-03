@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Optional, List, Tuple
 from zoneinfo import ZoneInfo
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 try:
@@ -95,6 +96,11 @@ def _invoice_id(party_type: str, party_id: str, period: str) -> str:
     return _bounded_id(f"inv-{party_type}-{safe_party}-{period}", f"inv-{party_type}")
 
 
+def _supplementary_invoice_id(party_type: str, party_id: str, period: str, seq: int) -> str:
+    safe_party = (party_id or "unknown").replace(" ", "-")
+    return _bounded_id(f"inv-{party_type}-{safe_party}-{period}-s{seq}", f"inv-{party_type}")
+
+
 def _get_or_create_open_invoice(
     db: Session,
     *,
@@ -103,13 +109,78 @@ def _get_or_create_open_invoice(
     party_name: str,
     period: str,
 ) -> InvoiceDB:
+    """Return an open (unpaid, unlocked) invoice for this party+period.
+
+    If the canonical period invoice is already paid, never grow it — create or
+    reuse a supplementary open invoice instead (forward-only).
+    """
     inv_id = _invoice_id(party_type, party_id, period)
     inv = db.query(InvoiceDB).filter(InvoiceDB.id == inv_id).first()
     ts = now_ist_iso()
     if inv:
         if inv.locked or is_period_locked(db, period):
             raise ValueError(f"Billing period {period} is locked; cannot modify invoice {inv_id}")
-        return inv
+        if (inv.status or "").lower() != "paid":
+            return inv
+        # Paid canonical invoice: find an open supplementary, or create one.
+        open_sup = (
+            db.query(InvoiceDB)
+            .filter(
+                InvoiceDB.party_type == party_type,
+                InvoiceDB.party_id == party_id,
+                InvoiceDB.billing_period == period,
+                InvoiceDB.id != inv.id,
+            )
+            .order_by(InvoiceDB.created_at.asc())
+            .all()
+        )
+        for cand in open_sup:
+            if cand.locked or is_period_locked(db, period):
+                continue
+            if (cand.status or "").lower() == "paid":
+                continue
+            return cand
+        seq = 2 + sum(1 for c in open_sup if "-s" in (c.id or ""))
+        # Count all extras so ids stay unique even if naming differs.
+        seq = max(seq, len(open_sup) + 2)
+        while True:
+            new_id = _supplementary_invoice_id(party_type, party_id, period, seq)
+            if not db.query(InvoiceDB).filter(InvoiceDB.id == new_id).first():
+                break
+            seq += 1
+        if is_period_locked(db, period):
+            raise ValueError(
+                f"Billing period {period} is locked; cannot create supplementary invoice "
+                f"for {party_type}/{party_id}"
+            )
+        meta = {"supplementaryOf": inv.id, "supplementarySeq": seq}
+        new_inv = InvoiceDB(
+            id=new_id,
+            party_type=party_type,
+            party_id=party_id,
+            party_name=party_name or party_id or inv.party_name,
+            billing_period=period,
+            status="pending",
+            locked=False,
+            total_amount=0,
+            currency=pricing.CURRENCY,
+            linked_invoice_id=inv.linked_invoice_id,
+            created_at=ts,
+            updated_at=ts,
+            metadata_=meta,
+        )
+        try:
+            with db.begin_nested():
+                db.add(new_inv)
+                db.flush()
+        except IntegrityError:
+            existing = db.query(InvoiceDB).filter(InvoiceDB.id == new_id).first()
+            if existing is not None:
+                logger.info("Supplementary invoice %s already created concurrently", new_id)
+                return existing
+            raise
+        logger.info("Created supplementary invoice %s (period invoice %s is paid)", new_id, inv.id)
+        return new_inv
     if is_period_locked(db, period):
         raise ValueError(f"Billing period {period} is locked; cannot create invoice for {party_type}/{party_id}")
     inv = InvoiceDB(
@@ -127,8 +198,18 @@ def _get_or_create_open_invoice(
         updated_at=ts,
         metadata_={},
     )
-    db.add(inv)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(inv)
+            db.flush()
+    except IntegrityError:
+        existing = db.query(InvoiceDB).filter(InvoiceDB.id == inv_id).first()
+        if existing is not None:
+            if existing.locked or is_period_locked(db, period):
+                raise ValueError(f"Billing period {period} is locked; cannot modify invoice {inv_id}")
+            logger.info("Open invoice %s already created concurrently", inv_id)
+            return existing
+        raise
     return inv
 
 
@@ -141,13 +222,32 @@ def invoice_includes_recheck(inv: Optional[InvoiceDB]) -> bool:
 # Open-invoice lines whose patient case was deleted. Amounts stay on the row.
 # Paid or locked invoices never use this status; their lines remain the settlement record.
 EXCLUDED_DELETED = "EXCLUDED_DELETED"
+# Centre prepaid at sign-off: line kept for audit, wallet already settled — not due.
+PREPAID_WALLET = "PREPAID_WALLET"
 
 
 def counted_lines(inv: Optional[InvoiceDB], lines: List[InvoiceLineItemDB]) -> List[InvoiceLineItemDB]:
-    live = [li for li in lines if line_item_status(li) != EXCLUDED_DELETED]
+    live = [
+        li for li in lines
+        if line_item_status(li) not in (EXCLUDED_DELETED, PREPAID_WALLET)
+    ]
     if not invoice_includes_recheck(inv):
         return live
     return [li for li in live if line_item_status(li) != CLAWBACK]
+
+
+def visible_invoice_lines(inv: Optional[InvoiceDB], lines: List[InvoiceLineItemDB]) -> List[InvoiceLineItemDB]:
+    """Lines shown on invoice UI: counted (due) plus prepaid-wallet (paid, listed)."""
+    shown = list(counted_lines(inv, lines))
+    seen = {li.id for li in shown}
+    for li in lines:
+        if line_item_status(li) == PREPAID_WALLET and li.id not in seen:
+            shown.append(li)
+            seen.add(li.id)
+    return sorted(
+        shown,
+        key=lambda li: (li.service_date or "", int(li.study_index or 0), li.id or ""),
+    )
 
 
 def recheck_lines(lines: List[InvoiceLineItemDB]) -> List[InvoiceLineItemDB]:
@@ -320,6 +420,14 @@ def create_billing_on_sign_off(
     # Prefer study_date on case for per-day breakdown; normalize to DD-MM-YYYY if possible
     service_date = case.study_date or now_ist().strftime("%d-%m-%Y")
 
+    # Bill centre by mode stamped at upload (missing = current centre mode).
+    try:
+        from app.routers.wallet import case_billing_mode, debit_for_case
+    except ImportError:
+        from app.routers.wallet import case_billing_mode, debit_for_case
+    center_row = db.query(CenterDB).filter(CenterDB.id == center_id).first()
+    prepaid_centre = case_billing_mode(db, case, center_row) == "prepaid"
+
     center_lines_created = []
     doctor_lines_created = []
     doctor_attribution = []
@@ -332,6 +440,8 @@ def create_billing_on_sign_off(
     # still written per study so reassign/recheck stay one payout per study.
     priced = [(study, _study_view_labels(study)) for study in studies]
     total_views = sum(len(labels) for _study, labels in priced)
+
+    pending_center_lines: List[InvoiceLineItemDB] = []
 
     for idx, (study, labels) in enumerate(priced, start=1):
         n_views = len(labels)
@@ -372,6 +482,7 @@ def create_billing_on_sign_off(
             status=ACTIVE,
         )
         db.add(c_line)
+        pending_center_lines.append(c_line)
         center_lines_created.append(c_line_id)
 
         if doctor_inv and d_line_id:
@@ -409,6 +520,19 @@ def create_billing_on_sign_off(
             )
 
     db.flush()
+
+    wallet_result = None
+    if prepaid_centre and center_total_added:
+        wallet_result = debit_for_case(
+            db, case_id, center_id, int(center_total_added), case=case
+        )
+        txn_id = (wallet_result or {}).get("txnId")
+        reason = f"wallet:{txn_id}" if txn_id else "wallet:prepaid"
+        for c_line in pending_center_lines:
+            c_line.status = PREPAID_WALLET
+            c_line.status_reason = reason
+        db.flush()
+
     _recompute_invoice_total(db, center_inv.id)
     for inv in doctor_invs.values():
         _recompute_invoice_total(db, inv.id)
@@ -424,6 +548,9 @@ def create_billing_on_sign_off(
         "doctorInvoiceId": first_doctor_inv.id if first_doctor_inv else None,
         "doctorInvoiceIds": [inv.id for inv in doctor_invs.values()],
         "centerTotalAdded": center_total_added,
+        "centerDueAdded": 0 if prepaid_centre else center_total_added,
+        "prepaidWallet": bool(prepaid_centre),
+        "wallet": wallet_result,
         "rates": rates.as_dict(),
         "doctorTotalAdded": doctor_total,
         "centerLineIds": center_lines_created,
@@ -492,6 +619,30 @@ def unlock_billing_period(db: Session, period: str, unlocked_by: str) -> dict:
     return {"period": period, "locked": False, "unlockedBy": unlocked_by, "invoicesUnlocked": len(invoices)}
 
 
+def _maybe_unfreeze_center_after_paid(db: Session, inv: InvoiceDB) -> None:
+    """If a centre invoice was just paid and no past-month dues remain, lift AUTO_UNPAID."""
+    if inv is None or (inv.party_type or "") != "center" or not inv.party_id:
+        return
+    try:
+        from app.postpaid import (
+            unpaid_center_invoices, invoice_due_amount, maybe_unfreeze_after_payment, center_is_frozen,
+        )
+        from app.models import CenterDB
+    except ImportError:
+        from app.postpaid import (
+            unpaid_center_invoices, invoice_due_amount, maybe_unfreeze_after_payment, center_is_frozen,
+        )
+        from app.models import CenterDB
+    remaining = 0
+    for other in unpaid_center_invoices(db, inv.party_id):
+        remaining += invoice_due_amount(db, other)
+    if remaining > 0:
+        return
+    center = db.query(CenterDB).filter(CenterDB.id == inv.party_id).first()
+    if center is not None and center_is_frozen(center):
+        maybe_unfreeze_after_payment(db, center)
+
+
 def set_invoice_status(db: Session, invoice_id: str, status: str) -> InvoiceDB:
     status = (status or "").lower().strip()
     if status not in ("paid", "pending"):
@@ -499,9 +650,14 @@ def set_invoice_status(db: Session, invoice_id: str, status: str) -> InvoiceDB:
     inv = db.query(InvoiceDB).filter(InvoiceDB.id == invoice_id).first()
     if not inv:
         raise KeyError("invoice not found")
+    # Drop deleted-patient lines before freezing as paid (autoflush=False).
+    if status == "paid":
+        sync_open_invoice_deletions(db, inv)
     inv.status = status
     inv.updated_at = now_ist_iso()
     db.flush()
+    if status == "paid":
+        _maybe_unfreeze_center_after_paid(db, inv)
     return inv
 
 
@@ -519,12 +675,18 @@ def mark_period_paid(
     invoices = q.all()
     ts = now_ist_iso()
     updated = 0
+    paid_centers = []
     for inv in invoices:
         if (inv.status or "").lower() != "paid":
+            sync_open_invoice_deletions(db, inv)
             inv.status = "paid"
             inv.updated_at = ts
             updated += 1
+            if (inv.party_type or "") == "center":
+                paid_centers.append(inv)
     db.flush()
+    for inv in paid_centers:
+        _maybe_unfreeze_center_after_paid(db, inv)
     return {
         "period": period,
         "partyType": party_type,
@@ -554,6 +716,7 @@ def invoice_to_dict(inv: InvoiceDB, include_effective_status: bool = True) -> di
 
 
 def line_item_to_dict(li: InvoiceLineItemDB) -> dict:
+    st = line_item_status(li)
     return {
         "id": li.id,
         "invoiceId": li.invoice_id,
@@ -577,9 +740,11 @@ def line_item_to_dict(li: InvoiceLineItemDB) -> dict:
         "amount": int(li.amount or 0),
         "currency": li.currency or "INR",
         "createdAt": li.created_at,
-        "status": line_item_status(li),
+        "status": st,
         "statusReason": getattr(li, "status_reason", None),
         "offsetsLineItemId": getattr(li, "offsets_line_item_id", None),
+        "paidFromWallet": st == PREPAID_WALLET,
+        "paymentLabel": "Paid from wallet" if st == PREPAID_WALLET else None,
     }
 
 
@@ -590,7 +755,9 @@ def group_lines_by_day(lines: List[InvoiceLineItemDB]) -> List[dict]:
         if day not in by_day:
             by_day[day] = {"serviceDate": day, "studies": [], "dayTotal": 0}
         by_day[day]["studies"].append(line_item_to_dict(li))
-        by_day[day]["dayTotal"] += int(li.amount or 0)
+        # Prepaid wallet lines are shown but do not add to due totals.
+        if line_item_status(li) != PREPAID_WALLET:
+            by_day[day]["dayTotal"] += int(li.amount or 0)
     # stable sort by date string
     return [by_day[k] for k in sorted(by_day.keys())]
 
@@ -607,7 +774,8 @@ def group_lines_by_center(lines: List[InvoiceLineItemDB]) -> List[dict]:
                 "centerTotal": 0,
             }
         by_center[cid]["studies"].append(line_item_to_dict(li))
-        by_center[cid]["centerTotal"] += int(li.amount or 0)
+        if line_item_status(li) != PREPAID_WALLET:
+            by_center[cid]["centerTotal"] += int(li.amount or 0)
     return list(by_center.values())
 
 

@@ -54,6 +54,10 @@ def db_to_schema(c: CenterDB) -> dict:
         "logoUrl": file_storage.public_url(meta.get("logoUrl")),
         "createdAt": c.created_at,
         "frozenAt": getattr(c, "frozen_at", None),
+        "isFrozen": bool(getattr(c, "is_frozen", None) or getattr(c, "frozen_at", None)),
+        "frozenReason": getattr(c, "frozen_reason", None),
+        "frozenType": getattr(c, "frozen_type", None),
+        "frozenBy": getattr(c, "frozen_by", None),
     }
 
 @router.get("", response_model=list[CenterResponse])
@@ -372,6 +376,8 @@ def save_center_core(center_in: CenterCreate, db: Session) -> dict:
 
 class FreezeBody(BaseModel):
     frozen: bool
+    reason: Optional[str] = None  # required when freezing (MANUAL)
+    note: Optional[str] = None  # optional on activate
 
 
 @router.put("/{center_id}/freeze", response_model=CenterResponse)
@@ -381,18 +387,22 @@ async def freeze_center(
     db: Session = Depends(get_db),
     _current_user: UserDB = Depends(require_roles("SUPER_ADMIN", "MANAGER")),
 ):
-    """Freeze/unfreeze a centre. Manager stages for Super Admin approval (202)."""
+    """Freeze (reason required) / Activate a centre. Manager stages for Super Admin approval (202)."""
     # MGRPERM:freeze_center
     require_manager_perm(_current_user, "centers", "write")
     try:
         from app.soft_delete import is_deleted
         from app.entity_lifecycle import set_center_frozen
+        from app.postpaid import FROZEN_MANUAL
     except ImportError:
         from app.soft_delete import is_deleted
         from app.entity_lifecycle import set_center_frozen
+        from app.postpaid import FROZEN_MANUAL
     center = db.query(CenterDB).filter(CenterDB.id == center_id).first()
     if not center or is_deleted(center):
         raise HTTPException(status_code=404, detail="Center not found")
+    if body.frozen and not (body.reason or "").strip():
+        raise HTTPException(status_code=400, detail="reason is required to freeze a centre")
     if _current_user.role == "MANAGER":
         try:
             from app.routers.approvals import (
@@ -405,17 +415,28 @@ async def freeze_center(
         action = "FREEZE_CENTER" if body.frozen else "UNFREEZE_CENTER"
         appr = create_pending_approval(
             db, _current_user, action_type=action, entity_type="center",
-            entity_id=center_id, payload={"id": center_id, "frozen": bool(body.frozen)},
+            entity_id=center_id,
+            payload={
+                "id": center_id,
+                "frozen": bool(body.frozen),
+                "reason": body.reason,
+                "note": body.note,
+            },
         )
         data = await announce_pending_approval(db, appr, _current_user)
         return pending_response(
             data,
-            ("Freeze" if body.frozen else "Unfreeze") + " request sent to the Super Admin for approval.",
+            ("Freeze" if body.frozen else "Activate") + " request sent to the Super Admin for approval.",
         )
     try:
-        set_center_frozen(db, center_id, bool(body.frozen), actor=_current_user)
+        set_center_frozen(
+            db, center_id, bool(body.frozen), actor=_current_user,
+            reason=body.reason, note=body.note, frozen_type=FROZEN_MANUAL if body.frozen else None,
+        )
     except LookupError:
         raise HTTPException(status_code=404, detail="Center not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     center = db.query(CenterDB).filter(CenterDB.id == center_id).first()
     return db_to_schema(center)
 

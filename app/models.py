@@ -48,6 +48,10 @@ class CenterDB(Base):
     metadata_ = Column("metadata", JSON_TYPE, nullable=True, default={})
     deleted_at = Column(String(50), nullable=True, index=True)
     frozen_at = Column(String(50), nullable=True, index=True)
+    is_frozen = Column(Boolean, nullable=True, default=False)
+    frozen_reason = Column(Text, nullable=True)
+    frozen_type = Column(String(20), nullable=True)  # AUTO_UNPAID | MANUAL
+    frozen_by = Column(String(255), nullable=True)
 
 class CaseDB(Base):
     __tablename__ = "cases"
@@ -425,7 +429,10 @@ class CenterWalletDB(Base):
 
 
 class WalletTopupDB(Base):
-    """t83: a centre's "Payment done" request, approved or rejected by the Super Admin."""
+    """t83: a centre's "Payment done" request, approved or rejected by the Super Admin.
+
+    purpose=TOPUP (prepaid wallet) or INVOICE_PAYMENT (postpaid monthly invoices).
+    """
     __tablename__ = "wallet_topups"
     __table_args__ = {'extend_existing': True}
 
@@ -439,6 +446,8 @@ class WalletTopupDB(Base):
     decided_by = Column(String(255), nullable=True)
     decided_at = Column(String(50), nullable=True)
     note = Column(Text, nullable=True)
+    purpose = Column(String(30), nullable=True, default="TOPUP")  # TOPUP | INVOICE_PAYMENT
+    invoice_ids = Column(Text, nullable=True)  # JSON list of invoice ids for INVOICE_PAYMENT
 
 
 class WalletTransactionDB(Base):

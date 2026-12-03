@@ -77,6 +77,8 @@ class CenterReportLayout(BaseModel):
     footerHeightMm: int = Field(ge=8, le=70)
     qrPosition: Literal["left", "right"] = "right"
     doctorDetailsPosition: Literal["left", "center", "right"] = "left"
+    # When true, print "PATIENT's Chest PA Radiograph shows:-" under the study title.
+    showStudyIntro: bool = True
 
     @model_validator(mode="after")
     def keep_report_body_usable(self):
@@ -122,6 +124,10 @@ class CenterResponse(CenterBase):
     id: str
     createdAt: str
     frozenAt: Optional[str] = None
+    isFrozen: Optional[bool] = None
+    frozenReason: Optional[str] = None
+    frozenType: Optional[str] = None
+    frozenBy: Optional[str] = None
 
     class Config:
         from_attributes = True
