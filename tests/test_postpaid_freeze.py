@@ -29,7 +29,7 @@ import app.models  # noqa: E402,F401
 Base.metadata.create_all(bind=engine)
 from app.main import app  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from app.models import CaseDB, CenterDB, InvoiceDB, InvoiceLineItemDB, StudyDB, UserDB  # noqa: E402
+from app.models import CaseDB, CenterDB, InvoiceDB, InvoiceLineItemDB, StudyDB, UserDB, UserNotificationDB  # noqa: E402
 from app.security import hash_password  # noqa: E402
 from app import postpaid as pp  # noqa: E402
 from app import billing as billing_svc  # noqa: E402
@@ -159,9 +159,64 @@ def test_day_1_5_shows_due():
     summary = pp.postpaid_due_summary(db, cid, as_of=day_ist(3))
     check("day 3 in payment window", summary["inPaymentWindow"] is True)
     check("due amount 90", summary["amount"] == 90, summary)
-    check("message mentions pay by 5th", "pay by 5th" in (summary["message"] or "").lower() or "5th" in (summary["message"] or ""))
+    msg = summary["message"] or ""
+    check("message has amount and month", "₹90 due for November 2026" in msg or "\u20b990 due for November 2026" in msg, msg)
+    check("message pay by 5 month", "Pay by 5 November 2026" in msg, msg)
+    check("message freeze warning", "account freeze" in msg and "6th" in msg, msg)
     r = c.get(f"/api/wallet/centers/{cid}/invoice-due", headers=SA)
     check("invoice-due endpoint", r.status_code == 200 and r.json()["amount"] == 90, r.text)
+    check("invoice-due message matches", "Pay by 5 November 2026" in (r.json().get("message") or ""), r.text)
+    db.close()
+
+
+def test_daily_due_reminder_days_1_5():
+    cid = make_center("Remind Centre", "remind@postpaid.test", "Pass123!")
+    seed_unpaid_invoice(cid, "Remind Centre", "2026-11", 75)
+    db = SessionLocal()
+    center_user = db.query(UserDB).filter(UserDB.email == "remind@postpaid.test").first()
+    check("remind centre user exists", center_user is not None)
+
+    out1 = pp.run_due_notifications(db, as_of=day_ist(1))
+    check("day 1 sends due", out1.get("due", 0) >= 1 and out1.get("reminder", 0) == 0, out1)
+    rows = (
+        db.query(UserNotificationDB)
+        .filter(UserNotificationDB.user_id == center_user.id, UserNotificationDB.kind == "INVOICE_DUE")
+        .all()
+    )
+    check("day 1 notification created", len(rows) >= 1, len(rows))
+    body = rows[-1].body or ""
+    check("day 1 body has new text", "Pay by 5 November 2026" in body and "6th" in body, body)
+
+    out1b = pp.run_due_notifications(db, as_of=day_ist(1))
+    rows_after = (
+        db.query(UserNotificationDB)
+        .filter(UserNotificationDB.user_id == center_user.id, UserNotificationDB.kind == "INVOICE_DUE")
+        .count()
+    )
+    check("day 1 no duplicate", rows_after == len(rows), {"before": len(rows), "after": rows_after, "out": out1b})
+
+    out2 = pp.run_due_notifications(db, as_of=day_ist(2))
+    check("day 2 sends reminder", out2.get("reminder", 0) >= 1 and out2.get("due", 0) == 0, out2)
+    rem = (
+        db.query(UserNotificationDB)
+        .filter(UserNotificationDB.user_id == center_user.id, UserNotificationDB.kind == "INVOICE_DUE_REMINDER")
+        .all()
+    )
+    check("day 2 reminder created", len(rem) >= 1, len(rem))
+    check("day 2 same message", "Pay by 5 November 2026" in (rem[-1].body or ""), rem[-1].body)
+
+    out2b = pp.run_due_notifications(db, as_of=day_ist(2))
+    rem_after = (
+        db.query(UserNotificationDB)
+        .filter(UserNotificationDB.user_id == center_user.id, UserNotificationDB.kind == "INVOICE_DUE_REMINDER")
+        .count()
+    )
+    check("day 2 no duplicate", rem_after == len(rem), {"before": len(rem), "after": rem_after, "out": out2b})
+
+    out5 = pp.run_due_notifications(db, as_of=day_ist(5))
+    check("day 5 sends reminder", out5.get("reminder", 0) >= 1, out5)
+    out6 = pp.run_due_notifications(db, as_of=day_ist(6))
+    check("day 6 no due reminder", out6.get("due", 0) == 0 and out6.get("reminder", 0) == 0, out6)
     db.close()
 
 
@@ -430,6 +485,13 @@ def test_frozen_centre_list_blanks_findings():
         flag_modified(case, "metadata_")
     except Exception:
         pass
+    for st in db.query(StudyDB).filter(StudyDB.case_id == case_id).all():
+        st.findings = "Study secret findings"
+        st.impression = "Study secret impression"
+        if hasattr(st, "technique"):
+            st.technique = "Study secret technique"
+        if hasattr(st, "doc_content"):
+            st.doc_content = "<p>study secret</p>"
     center = db.query(CenterDB).filter(CenterDB.id == cid).first()
     pp.apply_center_freeze(
         db, center, reason="list blank test", frozen_type="MANUAL", frozen_by="SA", commit=False,
@@ -437,7 +499,9 @@ def test_frozen_centre_list_blanks_findings():
     db.commit()
     db.close()
 
-    CH, _ = login("frozenlist@postpaid.test", "Pass123!")
+    CH, user = login("frozenlist@postpaid.test", "Pass123!")
+    check("login includes postpaidDue", isinstance(user.get("postpaidDue"), dict), user)
+    check("login postpaidDue frozen", user.get("postpaidDue", {}).get("frozen") is True, user.get("postpaidDue"))
     r = c.get("/api/reports", headers=CH)
     check("frozen list 200", r.status_code == 200, r.text)
     body = r.json()
@@ -450,6 +514,13 @@ def test_frozen_centre_list_blanks_findings():
     check("impressionsByBodyPart blanked", hit.get("impressionsByBodyPart") in (None, {}, []), hit)
     check("docContent blanked", hit.get("docContent") in (None, ""), hit)
     check("centreFrozen flag", hit.get("centreFrozen") is True or (isinstance(body, dict) and body.get("centreFrozen") is True), hit)
+    studies = hit.get("studies") or []
+    check("studies present for blank check", isinstance(studies, list) and len(studies) >= 1, hit)
+    for i, st in enumerate(studies):
+        check(f"study[{i}] findings blanked", st.get("findings") in (None, ""), st)
+        check(f"study[{i}] impression blanked", st.get("impression") in (None, ""), st)
+        check(f"study[{i}] technique blanked", st.get("technique") in (None, ""), st)
+        check(f"study[{i}] docContent blanked", st.get("docContent") in (None, ""), st)
 
 
 def test_first_wallet_request_after_restart_no_hang():
@@ -543,6 +614,7 @@ def test_concurrent_postpaid_signoffs_all_billed():
 
 if __name__ == "__main__":
     test_day_1_5_shows_due()
+    test_daily_due_reminder_days_1_5()
     test_day_6_freezes_unpaid_only()
     test_pending_request_blocks_freeze()
     test_approve_pays_and_unfreezes()

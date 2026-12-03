@@ -71,6 +71,16 @@ except Exception as e:
     logger.warning(f"Report comments table ensure skipped: {e}")
 
 
+# Postpaid columns before soft-delete (startup order: freeze cols first).
+try:
+    from app.postpaid import ensure_postpaid_columns, start_daily_scheduler
+except ImportError:
+    from app.postpaid import ensure_postpaid_columns, start_daily_scheduler
+try:
+    ensure_postpaid_columns()  # no bind — sets module _ensured
+except Exception as e:
+    logger.warning(f"Postpaid columns ensure skipped: {e}")
+
 try:
     from app.soft_delete import ensure_soft_delete_columns
 except ImportError:
@@ -121,17 +131,9 @@ except Exception as e:
 
 # Schema ensures at startup only (never ALTER/CREATE INDEX inside a request).
 try:
-    from app.postpaid import ensure_postpaid_columns, start_daily_scheduler
-except ImportError:
-    from app.postpaid import ensure_postpaid_columns, start_daily_scheduler
-try:
     from app.routers.wallet import ensure_wallet_tables
 except ImportError:
     from app.routers.wallet import ensure_wallet_tables
-try:
-    ensure_postpaid_columns()  # no bind — sets module _ensured
-except Exception as e:
-    logger.warning(f"Postpaid columns ensure skipped: {e}")
 try:
     ensure_wallet_tables()  # no bind — sets module _ensured
 except Exception as e:

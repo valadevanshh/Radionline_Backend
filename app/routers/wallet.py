@@ -771,6 +771,27 @@ async def request_topup(center_id: str, body: TopupIn, db: Session = Depends(get
     db.add(t)
     db.commit()
     data = _topup_dict(t, c.center_name)
+    # Bell badge for every Super Admin (separate from the Payments-to-verify popup).
+    try:
+        from app.notifications import notify, super_admin_user_ids
+        purpose_label = (
+            "invoice payment" if purpose == PURPOSE_INVOICE_PAYMENT else "wallet top-up"
+        )
+        await notify(
+            db,
+            super_admin_user_ids(db),
+            kind="PAYMENT_REQUESTED",
+            title=f"Payment requested: {c.center_name}",
+            body=(
+                f"{c.center_name} submitted \u20b9{amount} ({purpose_label}) "
+                f"for verification."
+            ),
+            case_id=t.id,
+            link="/dashboard?verifyPayments=1",
+            actor=user,
+        )
+    except Exception:
+        logger.exception("wallet payment SA bell notification failed")
     try:
         from app.websocket import manager
         await manager.broadcast({"type": "WALLET_TOPUP_REQUESTED", "topup": data})

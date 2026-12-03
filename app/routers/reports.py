@@ -1006,6 +1006,20 @@ def get_reports(
                         it["impressionsByBodyPart"] = None
                         it["docContent"] = None
                         it["centreFrozen"] = True
+                        for st in (it.get("studies") or []):
+                            if not isinstance(st, dict):
+                                continue
+                            st["findings"] = None
+                            st["impression"] = None
+                            st["technique"] = None
+                            st["docContent"] = None
+                            if isinstance(st.get("metadata"), dict):
+                                st["metadata"] = {
+                                    **st["metadata"],
+                                    "findings": None,
+                                    "impression": None,
+                                    "docContent": None,
+                                }
         except Exception:
             logger.exception("frozen centre list blanking failed")
 

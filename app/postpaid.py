@@ -206,8 +206,7 @@ def postpaid_due_summary(db: Session, center_id: str, *, as_of: Optional[datetim
     frozen = center_is_frozen(center)
     msg = None
     if total > 0 and (window or frozen):
-        month_txt = ", ".join(labels) if labels else "prior months"
-        msg = f"\u20b9{total} due for {month_txt}, pay by 5th"
+        msg = format_due_reminder_message(total, labels, as_of=as_of)
 
     upi_id, upi_name, collection_id, collection_label = active_collection_upi(db)
     return {
@@ -355,24 +354,64 @@ def apply_center_unfreeze(
         db.commit()
 
 
-def notify_center(db: Session, center_id: str, *, kind: str, title: str, body: str, actor=None) -> None:
+def format_due_reminder_message(
+    amount: int,
+    period_labels: Optional[List[str]] = None,
+    *,
+    as_of: Optional[datetime] = None,
+) -> str:
+    """Banner + notification copy for the days 1–5 payment window."""
+    month_txt = ", ".join(period_labels or []) if period_labels else "prior months"
+    return (
+        f"\u20b9{int(amount)} due for {month_txt}. "
+        f"Pay by 5 {month_txt} to avoid account freeze — "
+        f"uploads and reports will be blocked from the 6th."
+    )
+
+
+def notify_center(
+    db: Session,
+    center_id: str,
+    *,
+    kind: str,
+    title: str,
+    body: str,
+    actor=None,
+    as_of: Optional[datetime] = None,
+) -> None:
     try:
         from app.notifications import create_for_users, center_user_ids
+        from app.models import UserNotificationDB
     except ImportError:
         from app.notifications import create_for_users, center_user_ids
+        from app.models import UserNotificationDB
     try:
         recipients = center_user_ids(db, center_id)
         if not recipients:
             return
-        # Synthetic case id for unread dedupe within a day/kind
-        day = _ist_now().strftime("%Y-%m-%d")
+        # Synthetic case id: one notification per centre/kind/day (read or unread).
+        day = (as_of or _ist_now()).strftime("%Y-%m-%d")
+        case_id = f"{kind}:{center_id}:{day}"
+        already = {
+            r[0]
+            for r in db.query(UserNotificationDB.user_id)
+            .filter(
+                UserNotificationDB.kind == kind,
+                UserNotificationDB.case_id == case_id,
+                UserNotificationDB.user_id.in_(recipients),
+            )
+            .all()
+        }
+        recipients = [uid for uid in recipients if uid not in already]
+        if not recipients:
+            return
         create_for_users(
             db,
             recipients,
             kind=kind,
             title=title,
             body=body,
-            case_id=f"{kind}:{center_id}:{day}",
+            case_id=case_id,
             link="/dashboard/center-invoices",
             actor=actor,
         )
@@ -381,7 +420,7 @@ def notify_center(db: Session, center_id: str, *, kind: str, title: str, body: s
 
 
 def run_due_notifications(db: Session, *, as_of: Optional[datetime] = None) -> Dict[str, int]:
-    """Day-1 due + day-4 reminder for postpaid centres with unpaid past invoices."""
+    """Once-daily due reminder on days 1–5 IST for postpaid centres with unpaid past invoices."""
     try:
         from app.models import CenterDB
         from app.routers.wallet import billing_mode
@@ -394,7 +433,7 @@ def run_due_notifications(db: Session, *, as_of: Optional[datetime] = None) -> D
     day = payment_window_day(as_of)
     sent_due = 0
     sent_rem = 0
-    if day not in (1, 4):
+    if day < 1 or day > 5:
         return {"due": 0, "reminder": 0}
     centers = active_filter(db.query(CenterDB), CenterDB).all()
     for c in centers:
@@ -403,21 +442,25 @@ def run_due_notifications(db: Session, *, as_of: Optional[datetime] = None) -> D
         summary = postpaid_due_summary(db, c.id, as_of=as_of)
         if summary["amount"] <= 0:
             continue
-        msg = summary.get("message") or f"\u20b9{summary['amount']} due — pay by 5th"
+        msg = summary.get("message") or format_due_reminder_message(
+            summary["amount"], summary.get("periodLabels") or [], as_of=as_of,
+        )
         if day == 1:
             notify_center(
                 db, c.id,
                 kind=KIND_INVOICE_DUE,
                 title="Monthly invoice due",
                 body=msg,
+                as_of=as_of,
             )
             sent_due += 1
-        elif day == 4:
+        else:
             notify_center(
                 db, c.id,
                 kind=KIND_INVOICE_DUE_REMINDER,
                 title="Payment reminder",
-                body=f"Reminder: {msg}",
+                body=msg,
+                as_of=as_of,
             )
             sent_rem += 1
     return {"due": sent_due, "reminder": sent_rem}

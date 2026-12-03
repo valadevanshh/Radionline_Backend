@@ -31,6 +31,7 @@ class SessionUserResponse(UserResponse):
     pagePermissions: Optional[Dict[str, str]] = None
     canManageCenterUsers: Optional[bool] = None
     managerPermissions: Optional[Dict[str, Dict[str, bool]]] = None
+    postpaidDue: Optional[Dict[str, Any]] = None
 
 class LoginResponse(BaseModel):
     access_token: str
