@@ -468,6 +468,19 @@ _VIEW_NAMES = """
 
 _SIDE_RE = re.compile(r"\s*\((LEFT|RIGHT|BOTH)\)\s*$", re.I)
 
+# Bilateral markers on body_part or an explicit view label (not image/DICOM/report text).
+_BILATERAL_MARKER_RE = re.compile(
+    r"(?:\(\s*BOTH\s*\)|\bBILATERAL\b|\bBILAT\b|\bB\s*/\s*L\b|\bBOTH\b)",
+    re.I,
+)
+
+# Catalog names that contain BOTH but are a single pelvis study, not bilateral billing.
+_EXCLUDED_BILATERAL_BODIES = (
+    "PELVIS WITH BOTH HIPS",
+    "PELVIS AND BOTH HIPS (PBH)",
+    "PELVIS AND BOTH HIPS",
+)
+
 # Whole-token synonyms only. "LATERAL DECUBITUS" is not the same view as "LAT".
 _SYNONYMS = {
     "LAT": "LAT",
@@ -616,4 +629,46 @@ def billable_view_labels(*, body_part: str = "", explicit_views: Optional[Sequen
 
 
 def billable_view_count(*, body_part: str = "", explicit_views: Optional[Sequence] = None) -> int:
+    """Raw explicit/inferred view count (not doubled for bilateral)."""
     return len(billable_view_labels(body_part=body_part, explicit_views=explicit_views))
+
+
+def _excluded_bilateral_body(body_part: str) -> bool:
+    """PELVIS WITH BOTH HIPS / PELVIS AND BOTH HIPS (PBH) are never bilateral units."""
+    text = _SIDE_RE.sub("", _norm(body_part)).strip()
+    if not text:
+        return False
+    for name in _EXCLUDED_BILATERAL_BODIES:
+        if text == name or text.startswith(name + " "):
+            return True
+    return False
+
+
+def _has_bilateral_marker(text: str) -> bool:
+    return bool(text and _BILATERAL_MARKER_RE.search(_norm(text)))
+
+
+def is_bilateral(*, body_part: str = "", explicit_views: Optional[Sequence] = None) -> bool:
+    """True when this study alone is marked bilateral (BOTH / B/L / BILATERAL / BILAT).
+
+    Does not look at DICOM, images, report text, or other studies in the case.
+    LEFT + RIGHT as two separate studies each stay unilateral.
+    """
+    if _excluded_bilateral_body(body_part):
+        return False
+    if _has_bilateral_marker(body_part or ""):
+        return True
+    if isinstance(explicit_views, (list, tuple)):
+        for item in explicit_views:
+            if isinstance(item, str) and _has_bilateral_marker(item):
+                return True
+    return False
+
+
+def billing_unit_count(*, body_part: str = "", explicit_views: Optional[Sequence] = None) -> int:
+    """Billable pricing units for one study: view_count × 2 when bilateral, else view_count."""
+    n = billable_view_count(body_part=body_part, explicit_views=explicit_views)
+    n = max(1, int(n or 1))
+    if is_bilateral(body_part=body_part, explicit_views=explicit_views):
+        return n * 2
+    return n

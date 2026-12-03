@@ -306,6 +306,20 @@ def _study_view_labels(study) -> List[str]:
     )
 
 
+def _study_billing_units(study) -> int:
+    """Pricing units for one study (bilateral doubles the raw view count). Forward-only."""
+    try:
+        from app.view_billing import billing_unit_count
+    except ImportError:
+        from app.view_billing import billing_unit_count
+    meta = getattr(study, "metadata_", None) or {}
+    explicit = meta.get("views") if isinstance(meta, dict) else None
+    return billing_unit_count(
+        body_part=getattr(study, "body_part", "") or "",
+        explicit_views=explicit,
+    )
+
+
 def _priced_description(prefix: str, idx: int, n_studies: int, study, n_views: int) -> str:
     text = f"{prefix} {idx}/{n_studies}: {study.body_part} ({study.modality or 'X-Ray'})"
     if n_views > 1:
@@ -444,11 +458,12 @@ def create_billing_on_sign_off(
     pending_center_lines: List[InvoiceLineItemDB] = []
 
     for idx, (study, labels) in enumerate(priced, start=1):
-        n_views = len(labels)
+        # Raw labels stay for viewCount; pricing uses bilateral-aware units (forward-only).
+        n_units = _study_billing_units(study)
         doctor_id, doctor_name = _study_doctor(study)
         pay_first, pay_additional = _payout_for(doctor_id)
-        c_amt = sum(rates.center_amount(1 + offset) for offset in range(n_views))
-        d_amt = sum(_unit_amount(1 + offset, pay_first, pay_additional) for offset in range(n_views))
+        c_amt = sum(rates.center_amount(1 + offset) for offset in range(n_units))
+        d_amt = sum(_unit_amount(1 + offset, pay_first, pay_additional) for offset in range(n_units))
         center_total_added += c_amt
         doctor_inv = _doctor_inv(doctor_id, doctor_name) if doctor_id else None
         # Line ids are VARCHAR(100). study.id already contains case_id, so long body-part
@@ -465,7 +480,7 @@ def create_billing_on_sign_off(
             study_id=study.id,
             study_index=idx,
             service_date=service_date,
-            description=_priced_description("Study", idx, n, study, n_views),
+            description=_priced_description("Study", idx, n, study, n_units),
             modality=study.modality,
             body_part=study.body_part,
             patient_number=case.patient_number,
@@ -475,7 +490,7 @@ def create_billing_on_sign_off(
             doctor_id=doctor_id,
             doctor_name=doctor_name,
             unit_amount=c_amt,
-            quantity=n_views,
+            quantity=n_units,
             amount=c_amt,
             currency=pricing.CURRENCY,
             created_at=ts,
@@ -495,7 +510,7 @@ def create_billing_on_sign_off(
                 study_id=study.id,
                 study_index=idx,
                 service_date=service_date,
-                description=_priced_description("Payout study", idx, n, study, n_views),
+                description=_priced_description("Payout study", idx, n, study, n_units),
                 modality=study.modality,
                 body_part=study.body_part,
                 patient_number=case.patient_number,
@@ -505,7 +520,7 @@ def create_billing_on_sign_off(
                 doctor_id=doctor_id,
                 doctor_name=doctor_name,
                 unit_amount=d_amt,
-                quantity=n_views,
+                quantity=n_units,
                 amount=d_amt,
                 currency=pricing.CURRENCY,
                 created_at=ts,

@@ -34,11 +34,12 @@ from app.models import (  # noqa: E402
     UserDB,
 )
 from app.security import hash_password  # noqa: E402
-from app.view_billing import billable_view_count  # noqa: E402
+from app.view_billing import billable_view_count, billing_unit_count, is_bilateral  # noqa: E402
 from app.billing import (  # noqa: E402
     preview_open_invoice_deletion_adjustments,
     preview_view_count_deltas,
 )
+from app.routers import wallet as wallet_svc  # noqa: E402
 
 c = TestClient(app)
 results = []
@@ -94,6 +95,39 @@ def pure_view_counts():
     )
     # The helper has no image argument; a large file count cannot be passed in.
     check("function does not accept an image count", "image" not in billable_view_count.__code__.co_varnames)
+
+    # Bilateral: doubles units; billable_view_count stays the raw view count.
+    check("KNEE AP (BOTH) raw views 1", billable_view_count(body_part="KNEE AP (BOTH)") == 1)
+    check("KNEE AP (BOTH) units 2", billing_unit_count(body_part="KNEE AP (BOTH)") == 2)
+    check("BOTH KNEE AP units 2", billing_unit_count(body_part="BOTH KNEE AP") == 2)
+    check(
+        "BOTH KNEE AP/LATERAL units 4",
+        billing_unit_count(body_part="BOTH KNEE AP/LATERAL") == 4,
+    )
+    check(
+        "KNEE AP/LAT (BOTH) units 4",
+        billing_unit_count(body_part="KNEE AP/LAT (BOTH)") == 4,
+    )
+    check("KNEE AP (LEFT) units 1", billing_unit_count(body_part="KNEE AP (LEFT)") == 1)
+    check(
+        "KNEE AP/LAT (RIGHT) units 2",
+        billing_unit_count(body_part="KNEE AP/LAT (RIGHT)") == 2,
+    )
+    check(
+        "PELVIS WITH BOTH HIPS AP units 1",
+        billing_unit_count(body_part="PELVIS WITH BOTH HIPS AP") == 1,
+    )
+    check(
+        "PELVIS AND BOTH HIPS (PBH) AP units 1",
+        billing_unit_count(body_part="PELVIS AND BOTH HIPS (PBH) AP") == 1,
+    )
+    check("B/L ANKLE AP units 2", billing_unit_count(body_part="B/L ANKLE AP") == 2)
+    check(
+        "explicit AP (BOTH) units 2",
+        billing_unit_count(body_part="KNEE", explicit_views=["AP (BOTH)"]) == 2,
+    )
+    check("LEFT not bilateral", not is_bilateral(body_part="KNEE AP (LEFT)"))
+    check("PBH not bilateral", not is_bilateral(body_part="PELVIS WITH BOTH HIPS"))
 
 
 def make_center(name, email, password):
@@ -639,6 +673,81 @@ check("doctor cannot set doctor payout", c.put(
     f"/api/billing/doctor-pricing/{ada_id}", headers=ADA, json={"firstView": 1, "additionalView": 1}
 ).status_code == 403)
 check("doctor cannot list payout admin", c.get("/api/billing/doctor-pricing", headers=ADA).status_code == 403)
+
+# --- Bilateral billing (forward-only): centre + doctor amounts/quantities + upload estimate ---
+bilat = make_center("Bilateral Test Centre", "bilat@view.test", "Bilat123!")
+db = SessionLocal()
+est_both = wallet_svc.estimate_upload_charge(
+    db, bilat, [{"bodyPart": "KNEE AP (BOTH)", "views": ["AP"]}],
+)
+est_aplat_both = wallet_svc.estimate_upload_charge(
+    db, bilat, [{"bodyPart": "KNEE AP/LAT (BOTH)", "views": ["AP", "LAT"]}],
+)
+est_pbh = wallet_svc.estimate_upload_charge(
+    db, bilat, [{"bodyPart": "PELVIS WITH BOTH HIPS AP", "views": ["AP"]}],
+)
+est_left = wallet_svc.estimate_upload_charge(
+    db, bilat, [{"bodyPart": "KNEE AP (LEFT)", "views": ["AP"]}],
+)
+db.close()
+check("estimate KNEE AP (BOTH) = 45", est_both == 45, est_both)
+check("estimate KNEE AP/LAT (BOTH) = 75", est_aplat_both == 75, est_aplat_both)
+check("estimate PELVIS WITH BOTH HIPS AP = 30", est_pbh == 30, est_pbh)
+check("estimate KNEE AP (LEFT) = 30", est_left == 30, est_left)
+
+cases_bilat = [
+    ("FAKE BILAT KNEE BOTH", [{"bodyPart": "KNEE AP (BOTH)", "views": ["AP"], "images": [], "studyDate": "07-11-2026"}], 45, 2),
+    ("FAKE BILAT BOTH KNEE", [{"bodyPart": "BOTH KNEE AP", "views": ["AP"], "images": [], "studyDate": "07-11-2026"}], 45, 2),
+    ("FAKE BILAT BOTH APLAT", [{"bodyPart": "BOTH KNEE AP/LATERAL", "views": ["AP", "LATERAL"], "images": [], "studyDate": "07-11-2026"}], 75, 4),
+    ("FAKE BILAT APLAT BOTH", [{"bodyPart": "KNEE AP/LAT (BOTH)", "views": ["AP", "LAT"], "images": [], "studyDate": "07-11-2026"}], 75, 4),
+    ("FAKE BILAT LEFT", [{"bodyPart": "KNEE AP (LEFT)", "views": ["AP"], "images": [], "studyDate": "07-11-2026"}], 30, 1),
+    ("FAKE BILAT RIGHT APLAT", [{"bodyPart": "KNEE AP/LAT (RIGHT)", "views": ["AP", "LAT"], "images": [], "studyDate": "07-11-2026"}], 45, 2),
+    ("FAKE BILAT PBH WITH", [{"bodyPart": "PELVIS WITH BOTH HIPS AP", "views": ["AP"], "images": [], "studyDate": "07-11-2026"}], 30, 1),
+    ("FAKE BILAT PBH AND", [{"bodyPart": "PELVIS AND BOTH HIPS (PBH) AP", "views": ["AP"], "images": [], "studyDate": "07-11-2026"}], 30, 1),
+    ("FAKE BILAT BL ANKLE", [{"bodyPart": "B/L ANKLE AP", "views": ["AP"], "images": [], "studyDate": "07-11-2026"}], 45, 2),
+]
+for name, studies, amt, qty in cases_bilat:
+    rep = upload(bilat, ADA, name, studies)
+    sign_all(ADA, rep)
+
+lr = upload(bilat, ADA, "FAKE BILAT LR PAIR", [
+    {"bodyPart": "LEFT KNEE AP", "views": ["AP"], "images": [], "studyDate": "07-11-2026"},
+    {"bodyPart": "RIGHT KNEE AP", "views": ["AP"], "images": [], "studyDate": "07-11-2026"},
+])
+sign_all(ADA, lr)
+
+c_inv = center_invoice_for(bilat)
+d_inv = doctor_invoice(ADA)
+check("bilateral centre invoice loaded", c_inv is not None)
+check("bilateral doctor invoice loaded", d_inv is not None)
+if c_inv and d_inv:
+    for name, _studies, amt, qty in cases_bilat:
+        cl = line_for(c_inv, name)
+        dl = line_for(d_inv, name)
+        check(f"centre {name} amount", cl is not None and int(cl["amount"]) == amt, cl)
+        check(f"centre {name} qty", cl is not None and int(cl.get("quantity") or 0) == qty, cl)
+        check(f"doctor {name} amount", dl is not None and int(dl["amount"]) == amt, dl)
+        check(f"doctor {name} qty", dl is not None and int(dl.get("quantity") or 0) == qty, dl)
+    # LEFT + RIGHT as two studies stay 1+1 (not combined bilateral).
+    lr_lines_c = [li for li in (c_inv.get("lineItems") or []) if li.get("patientName") == "FAKE BILAT LR PAIR"]
+    lr_lines_d = [li for li in (d_inv.get("lineItems") or []) if li.get("patientName") == "FAKE BILAT LR PAIR"]
+    check("LR pair two centre lines", len(lr_lines_c) == 2, lr_lines_c)
+    check("LR pair two doctor lines", len(lr_lines_d) == 2, lr_lines_d)
+    check(
+        "LR pair centre 1+1 amounts",
+        sorted(int(li["amount"]) for li in lr_lines_c) == [30, 30],
+        lr_lines_c,
+    )
+    check(
+        "LR pair centre qty 1+1",
+        sorted(int(li.get("quantity") or 0) for li in lr_lines_c) == [1, 1],
+        lr_lines_c,
+    )
+    check(
+        "LR pair doctor 1+1 amounts",
+        sorted(int(li["amount"]) for li in lr_lines_d) == [30, 30],
+        lr_lines_d,
+    )
 
 failed = [name for name, ok in results if not ok]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")

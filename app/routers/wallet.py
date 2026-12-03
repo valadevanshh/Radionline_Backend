@@ -163,7 +163,7 @@ def estimate_upload_charge(
     dicts with ``bodyPart`` / ``views``.
     """
     try:
-        from app.view_billing import billable_view_count
+        from app.view_billing import billing_unit_count
         from app import billing as billing_svc
         rates = billing_svc.rates_for_center(db, center_id)
     except Exception:
@@ -181,7 +181,7 @@ def estimate_upload_charge(
                 views = item[2] if len(item) >= 3 else None
             else:
                 bp, views = "", None
-            n = billable_view_count(body_part=bp or "", explicit_views=views)
+            n = billing_unit_count(body_part=bp or "", explicit_views=views)
             total += sum(rates.center_amount(1 + offset) for offset in range(max(1, n)))
         return int(total)
     if upload_views is not None:
@@ -199,8 +199,8 @@ def estimate_case_charge(db: Session, case: CaseDB) -> int:
         total = 0
         rates = billing_svc.rates_for_center(db, case.radiology_center_id)
         for study in studies:
-            n_views = len(billing_svc._study_view_labels(study))
-            total += sum(rates.center_amount(1 + offset) for offset in range(max(1, n_views)))
+            n_units = billing_svc._study_billing_units(study)
+            total += sum(rates.center_amount(1 + offset) for offset in range(max(1, n_units)))
         return int(total)
     except Exception:
         return report_charge(db, case.radiology_center_id)
