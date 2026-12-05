@@ -562,6 +562,198 @@ def get_my_work(
     }
 
 
+IST_OFFSET_MINUTES = 330
+
+
+def _iso_study_date_expr():
+    """cases.study_date as YYYY-MM-DD text (stored as DD-MM-YYYY, DD/MM/YYYY or ISO), portable SQL."""
+    sd = func.trim(CaseDB.study_date)
+    dmy = (
+        func.substr(sd, 7, 4).op("||")("-").op("||")(func.substr(sd, 4, 2)).op("||")("-").op("||")(func.substr(sd, 1, 2))
+    )
+    return case((func.substr(sd, 5, 1) == "-", func.substr(sd, 1, 10)), else_=dmy)
+
+
+def _parse_iso_day(value: Optional[str]):
+    """YYYY-MM-DD or DD-MM-YYYY / DD/MM/YYYY -> date (None when empty or invalid)."""
+    from datetime import date as _date
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        dmy = case_ops.normalize_study_date(s)  # DD-MM-YYYY, validated
+        return _date(int(dmy[6:10]), int(dmy[3:5]), int(dmy[0:2]))
+    except Exception:
+        return None
+
+
+def _ist_today():
+    from datetime import timezone, timedelta
+    return datetime.now(timezone(timedelta(minutes=IST_OFFSET_MINUTES))).date()
+
+
+def _dashboard_buckets(day_from, day_to, bucket: str):
+    """[(key, label, start, end)] covering day_from..day_to; week buckets start on Monday."""
+    from datetime import timedelta
+    out = []
+    if bucket == "day":
+        d = day_from
+        while d <= day_to:
+            out.append((d.isoformat(), d.strftime("%d-%m"), d, d))
+            d += timedelta(days=1)
+    elif bucket == "week":
+        d = day_from - timedelta(days=day_from.weekday())
+        while d <= day_to:
+            s, e = max(d, day_from), min(d + timedelta(days=6), day_to)
+            out.append((s.isoformat(), s.strftime("%d-%m"), s, e))
+            d += timedelta(days=7)
+    else:
+        y, m = day_from.year, day_from.month
+        while (y, m) <= (day_to.year, day_to.month):
+            first = day_from.replace(year=y, month=m, day=1)
+            nxt = first.replace(year=y + (m == 12), month=1 if m == 12 else m + 1)
+            s, e = max(first, day_from), min(nxt - timedelta(days=1), day_to)
+            out.append((f"{y:04d}-{m:02d}", first.strftime("%b %Y"), s, e))
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+@router.get("/dashboard")
+def get_reports_dashboard(
+    from_date: Optional[str] = Query(None, description="YYYY-MM-DD (IST study date), default today-6"),
+    to_date: Optional[str] = Query(None, description="YYYY-MM-DD (IST study date), default today"),
+    bucket: Optional[str] = Query("auto", description="auto | day | week | month"),
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(get_current_user),
+):
+    """Dashboard aggregates for one IST date range (by cases.study_date), scoped like /reports.
+    One SQL aggregate per widget; no rows are loaded into Python except the per-day counts."""
+    from datetime import timedelta
+    require_manager_perm(current_user, "reports", "read")
+    today = _ist_today()
+    day_to = _parse_iso_day(to_date) or today
+    day_from = _parse_iso_day(from_date) or (day_to - timedelta(days=6))
+    if day_from > day_to:
+        day_from, day_to = day_to, day_from
+    if (day_to - day_from).days > 3660:
+        raise HTTPException(status_code=400, detail="Date range is limited to 10 years")
+    span = (day_to - day_from).days + 1
+    b = (bucket or "auto").lower()
+    if b not in ("day", "week", "month"):
+        b = "day" if span <= 31 else "week" if span <= 186 else "month"
+
+    doc_query = active_filter(db.query(DoctorDB), DoctorDB)
+    doctor_count = doc_query.with_entities(func.count(DoctorDB.id)).scalar() or 0
+    iso = _iso_study_date_expr()
+    empty = {
+        "range": {"from": day_from.isoformat(), "to": day_to.isoformat(), "days": span, "bucket": b, "today": today.isoformat()},
+        "totals": {"total": 0, "completed": 0, "pending": 0, "in_review": 0, "unclaimed": 0,
+                   "urgent_open": 0, "urgent": 0, "portable": 0, "today": 0},
+        "series": [{"key": k, "label": lab, "from": s.isoformat(), "to": e.isoformat(), "n": 0}
+                   for k, lab, s, e in _dashboard_buckets(day_from, day_to, b)],
+        "centres": [], "centreCount": 0, "bodyParts": [], "doctorCount": doctor_count, "revenue": None,
+    }
+    base = _build_reports_query(db=db, current_user=current_user)
+    if base is None:
+        return empty
+    in_range = base.filter(iso >= day_from.isoformat(), iso <= day_to.isoformat())
+
+    row = in_range.with_entities(
+        func.count(CaseDB.id).label("total"),
+        func.count(CaseDB.id).filter(CaseDB.status == "Completed").label("completed"),
+        func.count(CaseDB.id).filter(CaseDB.status != "Completed").label("pending"),
+        func.count(CaseDB.id).filter(CaseDB.status == "In Review").label("in_review"),
+        func.count(CaseDB.id).filter(and_(CaseDB.is_urgent == True, CaseDB.status != "Completed")).label("urgent_open"),
+        func.count(CaseDB.id).filter(CaseDB.is_urgent == True).label("urgent"),
+    ).first()
+    total = int(row.total or 0) if row else 0
+    completed = int(row.completed or 0) if row else 0
+    pending = int(row.pending or 0) if row else 0
+    in_review = int(row.in_review or 0) if row else 0
+    totals = {
+        "total": total,
+        "completed": completed,
+        "pending": pending,
+        "in_review": in_review,
+        # Pending = everything not signed; "unclaimed" here is the rest of it (not In Review),
+        # so Pending card == unclaimed + in_review exactly.
+        "unclaimed": max(0, pending - in_review),
+        "urgent_open": int(row.urgent_open or 0) if row else 0,
+        "urgent": int(row.urgent or 0) if row else 0,
+        "portable": 0,
+        "today": base.filter(iso == today.isoformat()).with_entities(func.count(CaseDB.id)).scalar() or 0,
+    }
+    # Portable lives in the case metadata JSON: count it in Python over the ids only when needed.
+    try:
+        totals["portable"] = sum(
+            1 for (m,) in in_range.with_entities(CaseDB.metadata_).all() if isinstance(m, dict) and m.get("isPortable")
+        )
+    except Exception:
+        totals["portable"] = 0
+
+    per_day = dict(
+        in_range.with_entities(iso.label("d"), func.count(CaseDB.id)).group_by(iso).all()
+    )
+    series = []
+    for k, lab, s, e in _dashboard_buckets(day_from, day_to, b):
+        n = 0
+        d = s
+        while d <= e:
+            n += int(per_day.get(d.isoformat(), 0) or 0)
+            d += timedelta(days=1)
+        series.append({"key": k, "label": lab, "from": s.isoformat(), "to": e.isoformat(), "n": n})
+
+    centre_rows = (
+        in_range.with_entities(
+            CaseDB.radiology_center_id,
+            func.max(CaseDB.radiology_center_name),
+            func.count(CaseDB.id).filter(CaseDB.status != "Completed"),
+            func.count(CaseDB.id).filter(CaseDB.status == "Completed"),
+        )
+        .group_by(CaseDB.radiology_center_id)
+        .all()
+    )
+    centres = sorted(
+        ({"id": cid, "name": name or "\u2014", "pending": int(p or 0), "signed": int(s or 0), "total": int(p or 0) + int(s or 0)}
+         for cid, name, p, s in centre_rows),
+        key=lambda c: (-c["total"], c["name"]),
+    )
+
+    case_ids = in_range.with_entities(CaseDB.id).subquery()
+    part_rows = (
+        db.query(func.upper(func.trim(StudyDB.body_part)), func.count(StudyDB.id))
+        .filter(StudyDB.case_id.in_(db.query(case_ids.c.id)))
+        .group_by(func.upper(func.trim(StudyDB.body_part)))
+        .order_by(func.count(StudyDB.id).desc())
+        .limit(5)
+        .all()
+    )
+
+    revenue = None
+    if current_user.role == "SUPER_ADMIN":
+        from app.models import InvoiceDB
+        p_from, p_to = day_from.strftime("%Y-%m"), day_to.strftime("%Y-%m")
+        sums = dict(
+            db.query(InvoiceDB.party_type, func.coalesce(func.sum(InvoiceDB.total_amount), 0))
+            .filter(InvoiceDB.billing_period >= p_from, InvoiceDB.billing_period <= p_to)
+            .group_by(InvoiceDB.party_type)
+            .all()
+        )
+        cb, dp = int(sums.get("center", 0) or 0), int(sums.get("doctor", 0) or 0)
+        revenue = {"fromPeriod": p_from, "toPeriod": p_to, "centerBilling": cb, "doctorPayouts": dp,
+                   "net": cb - dp, "currency": pricing.CURRENCY}
+
+    return {
+        **empty,
+        "totals": totals,
+        "series": series,
+        "centres": centres[:8],
+        "centreCount": len(centres),
+        "bodyParts": [{"name": n or "\u2014", "n": int(c or 0)} for n, c in part_rows],
+        "revenue": revenue,
+    }
+
+
 @router.get("/stats")
 def get_reports_stats(
     search: Optional[str] = Query(None),
@@ -689,7 +881,10 @@ def _build_reports_query(
                 CaseDB.radiology_center_name.ilike(term),
             )
         )
-    if status and status.upper() != "ALL":
+    if status and status.upper() == "OPEN":
+        # Dashboard "Pending" card: everything not signed yet (Pending + In Review)
+        query = query.filter(CaseDB.status != "Completed")
+    elif status and status.upper() != "ALL":
         query = query.filter(CaseDB.status == status)
     if center_id and center_id.upper() != "ALL":
         query = query.filter(CaseDB.radiology_center_id == center_id)
@@ -722,10 +917,15 @@ def _build_reports_query(
                 ),
             )
         )
-    if from_date:
-        query = query.filter(CaseDB.study_date >= from_date)
-    if to_date:
-        query = query.filter(CaseDB.study_date <= to_date)
+    # study_date is stored as DD-MM-YYYY: compare as YYYY-MM-DD (plain text compare was wrong).
+    day_from = _parse_iso_day(from_date) if from_date else None
+    day_to = _parse_iso_day(to_date) if to_date else None
+    if day_from or day_to:
+        iso = _iso_study_date_expr()
+        if day_from:
+            query = query.filter(iso >= day_from.isoformat())
+        if day_to:
+            query = query.filter(iso <= day_to.isoformat())
 
     return query
 

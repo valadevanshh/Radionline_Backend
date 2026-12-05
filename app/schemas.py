@@ -80,6 +80,8 @@ class CenterReportLayout(BaseModel):
     doctorDetailsPosition: Literal["left", "center", "right"] = "left"
     # When true, print "PATIENT's Chest PA Radiograph shows:-" under the study title.
     showStudyIntro: bool = True
+    # When true, print the study image(s) on extra page(s) after the report text. Opt-in.
+    showImagesInReport: bool = False
 
     @model_validator(mode="after")
     def keep_report_body_usable(self):
