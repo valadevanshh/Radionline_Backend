@@ -858,6 +858,51 @@ class ReportsPaginationAndVisibilityTests(unittest.TestCase):
         self.assertEqual(ids, expected)
 
 
+    def test_only_pending_urgent_pinned_completed_urgent_in_date_order(self):
+        """Only PENDING urgent entries (urgent and status != Completed) are pinned
+        on top of their date. Completed urgent entries sort by created_at desc
+        together with regular entries. Order holds across pages."""
+        rows = [
+            # id, status, urgent, created_at
+            ("pu-today-done-urg-new", "Completed", True, "2026-11-21T12:00:00Z"),
+            ("pu-today-pending-urg", "Pending", True, "2026-11-21T08:00:00Z"),
+            ("pu-today-reg", "Completed", False, "2026-11-21T10:00:00Z"),
+            ("pu-today-review-urg", "In Review", True, "2026-11-21T07:00:00Z"),
+            ("pu-today-done-urg-old", "Completed", True, "2026-11-21T06:00:00Z"),
+            ("pu-today-pending-reg", "Pending", False, "2026-11-21T11:00:00Z"),
+            # Yesterday: pending urgent must stay below today's entries (date-wise)
+            ("pu-yest-pending-urg", "Pending", True, "2026-11-20T16:00:00Z"),
+            ("pu-yest-done-urg", "Completed", True, "2026-11-20T18:00:00Z"),
+            ("pu-yest-reg", "Completed", False, "2026-11-20T17:00:00Z"),
+        ]
+        for cid, st, urg, ca in rows:
+            self._create_case(cid, "PUP-" + cid, "Patient " + cid, status=st, is_urgent=urg, created_at=ca)
+        self.db.flush()
+
+        expected = [
+            # 2026-11-21: pending urgent first (by created_at desc), then the rest by created_at desc
+            "pu-today-pending-urg",
+            "pu-today-review-urg",
+            "pu-today-done-urg-new",
+            "pu-today-pending-reg",
+            "pu-today-reg",
+            "pu-today-done-urg-old",
+            # 2026-11-20
+            "pu-yest-pending-urg",
+            "pu-yest-done-urg",
+            "pu-yest-reg",
+        ]
+        res = get_reports(page=1, page_size=100, search="PUP-", db=self.db, current_user=self.admin_user)
+        ids = [it["id"] for it in res["items"] if it["id"].startswith("pu-")]
+        self.assertEqual(ids, expected)
+
+        # Server-side pagination: page 2 of size 4 continues the same order
+        paged = []
+        for pg in (1, 2, 3):
+            r = get_reports(page=pg, page_size=4, search="PUP-", db=self.db, current_user=self.admin_user)
+            paged.extend(it["id"] for it in r["items"] if it["id"].startswith("pu-"))
+        self.assertEqual(paged, expected)
+
 def tearDownModule():
     global engine, TEMP
     if engine:

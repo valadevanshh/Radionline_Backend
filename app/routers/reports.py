@@ -931,11 +931,17 @@ def _build_reports_query(
 
 
 def _order_reports_query(query, db: Session):
-    # Date-wise descending, with urgent entries on top for each date,
-    # followed by partial cases, then created_at desc, and id desc.
+    # Date-wise descending, with only PENDING urgent entries (urgent and not
+    # yet Completed; same definition as the Pending count) on top for each date.
+    # Completed urgent entries sort in their normal place by created_at desc.
+    # Then partial cases, created_at desc, and id desc.
+    pending_urgent = case(
+        (and_(CaseDB.is_urgent.is_(True), CaseDB.status != "Completed"), 1),
+        else_=0,
+    )
     return query.order_by(
         func.substr(CaseDB.created_at, 1, 10).desc().nullslast(),
-        CaseDB.is_urgent.desc().nullslast(),
+        pending_urgent.desc(),
         CaseDB.is_partial.desc().nullslast(),
         CaseDB.created_at.desc().nullslast(),
         CaseDB.id.desc(),
