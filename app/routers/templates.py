@@ -90,6 +90,7 @@ def db_to_schema(t: TemplateDB) -> dict:
         "centerName": t.center_name,
         "modality": t.modality,
         "bodyPart": meta.get("bodyPart"),
+        "reportHeader": meta.get("reportHeader"),
         "findings": meta.get("findings"),
         "impression": meta.get("impression"),
         "content": meta.get("content"),
@@ -322,6 +323,7 @@ def save_template_core(
 
         meta_payload = {
             "bodyPart": tmpl_in.bodyPart,
+            "reportHeader": (tmpl_in.reportHeader or "").strip() or None,
             "findings": tmpl_in.findings,
             "impression": tmpl_in.impression,
             "content": tmpl_in.content,
@@ -336,6 +338,7 @@ def save_template_core(
         created_at = datetime.utcnow().isoformat() + "Z"
         meta_payload = {
             "bodyPart": tmpl_in.bodyPart,
+            "reportHeader": (tmpl_in.reportHeader or "").strip() or None,
             "findings": tmpl_in.findings,
             "impression": tmpl_in.impression,
             "content": tmpl_in.content,

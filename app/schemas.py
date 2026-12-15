@@ -221,6 +221,8 @@ class TemplateBase(BaseModel):
     centerName: str = "All Centers"
     modality: str
     bodyPart: Optional[str] = None
+    # Study title printed on the report (not the template nickname in `title`).
+    reportHeader: Optional[str] = None
     findings: Optional[str] = None
     impression: Optional[str] = None
     content: Optional[str] = None
