@@ -23,6 +23,7 @@ try:
         DoctorDB,
         CenterDB,
         CenterPricingDB,
+        ReportDB,
     )
     from app import pricing
 except ImportError:
@@ -35,6 +36,7 @@ except ImportError:
         DoctorDB,
         CenterDB,
         CenterPricingDB,
+        ReportDB,
     )
     from app import pricing
 
@@ -728,6 +730,42 @@ def invoice_to_dict(inv: InvoiceDB, include_effective_status: bool = True) -> di
         "createdAt": inv.created_at,
         "updatedAt": inv.updated_at,
     }
+
+
+def referring_physician_names_by_case(db: Session, case_ids: List[str]) -> dict:
+    """Referring doctor stored on each patient case, for invoice display.
+
+    Falls back to the report row when the case row has no name.
+    """
+    ids = [cid for cid in dict.fromkeys(case_ids or []) if cid]
+    if not ids:
+        return {}
+    names = {}
+    for case_id, name in (
+        db.query(CaseDB.id, CaseDB.referring_physician_name)
+        .filter(CaseDB.id.in_(ids))
+        .all()
+    ):
+        names[case_id] = (name or "").strip()
+    missing = [cid for cid in ids if not names.get(cid)]
+    if missing:
+        for case_id, name in (
+            db.query(ReportDB.id, ReportDB.referring_physician_name)
+            .filter(ReportDB.id.in_(missing))
+            .all()
+        ):
+            text = (name or "").strip()
+            if text and not names.get(case_id):
+                names[case_id] = text
+    return names
+
+
+def attach_referring_physician_names(db: Session, items: List[dict]) -> List[dict]:
+    """Add referringPhysicianName to invoice line dicts. Missing names stay blank."""
+    names = referring_physician_names_by_case(db, [item.get("caseId") for item in items or []])
+    for item in items or []:
+        item["referringPhysicianName"] = names.get(item.get("caseId") or "", "") or ""
+    return items
 
 
 def line_item_to_dict(li: InvoiceLineItemDB) -> dict:

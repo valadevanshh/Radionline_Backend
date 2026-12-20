@@ -414,6 +414,13 @@ def get_invoice(
     data["dueTotal"] = sum(int(li.amount or 0) for li in billing_svc.counted_lines(inv, lines))
     if inv.party_type == "doctor":
         data["byCenter"] = billing_svc.group_lines_by_center(shown)
+    # Centre Excel shows the referring doctor from the case, not the reporting radiologist.
+    billing_svc.attach_referring_physician_names(db, data["lineItems"])
+    billing_svc.attach_referring_physician_names(db, data["recheckLines"])
+    for day in data["byDay"]:
+        billing_svc.attach_referring_physician_names(db, day.get("studies") or [])
+    for center in data.get("byCenter") or []:
+        billing_svc.attach_referring_physician_names(db, center.get("studies") or [])
     return data
 
 
