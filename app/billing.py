@@ -552,6 +552,19 @@ def create_billing_on_sign_off(
     for inv in doctor_invs.values():
         _recompute_invoice_total(db, inv.id)
 
+    referral_summary = _accrue_referral_payout(
+        db,
+        case=case,
+        studies=studies,
+        center_charge=center_total_added,
+        period=period,
+        billing_event_id=billing_event_id,
+        service_date=service_date,
+        ts=ts,
+        center_id=center_id,
+        center_name=center_name,
+    )
+
     first_doctor_inv = next(iter(doctor_invs.values()), None)
     summary = {
         "billingEventId": billing_event_id,
@@ -568,12 +581,81 @@ def create_billing_on_sign_off(
         "wallet": wallet_result,
         "rates": rates.as_dict(),
         "doctorTotalAdded": doctor_total,
+        "referralPayout": referral_summary,
         "centerLineIds": center_lines_created,
         "doctorLineIds": doctor_lines_created,
         "doctorAttribution": doctor_attribution,
     }
     logger.info("Billing created on sign-off: %s", summary)
     return summary
+
+
+def _accrue_referral_payout(
+    db: Session,
+    *,
+    case: CaseDB,
+    studies: List[StudyDB],
+    center_charge: int,
+    period: str,
+    billing_event_id: str,
+    service_date: str,
+    ts: str,
+    center_id: str,
+    center_name: str,
+) -> Optional[dict]:
+    """One referral payout line for the signed report, on that person's monthly invoice."""
+    try:
+        from app import referrals as referral_svc
+    except ImportError:
+        from app import referrals as referral_svc
+    try:
+        referral_svc.ensure_referral_tables()
+        payout = referral_svc.payout_for_case(db, case, center_charge)
+    except Exception:
+        logger.exception("Referral payout lookup failed for case %s", case.id)
+        return None
+    if not payout or int(payout.get("amount") or 0) <= 0 or not studies:
+        return payout
+    study = studies[0]
+    inv = _get_or_create_open_invoice(
+        db,
+        party_type="referrer",
+        party_id=payout["referralPersonId"],
+        party_name=payout["name"],
+        period=period,
+    )
+    line_id = _bounded_id(f"ili-r-{case.id}-{study.id}", "ili-r")
+    db.add(InvoiceLineItemDB(
+        id=line_id,
+        invoice_id=inv.id,
+        paired_line_item_id=None,
+        billing_event_id=billing_event_id,
+        case_id=case.id,
+        study_id=study.id,
+        study_index=1,
+        service_date=service_date,
+        description=f"Referral report: {case.full_name} ({len(studies)} stud{'y' if len(studies) == 1 else 'ies'})",
+        modality=study.modality,
+        body_part=study.body_part,
+        patient_number=case.patient_number,
+        patient_name=case.full_name,
+        center_id=center_id,
+        center_name=center_name,
+        doctor_id=None,
+        doctor_name=payout["name"],
+        unit_amount=int(payout["amount"]),
+        quantity=1,
+        amount=int(payout["amount"]),
+        currency=pricing.CURRENCY,
+        created_at=ts,
+        status=ACTIVE,
+    ))
+    db.flush()
+    _recompute_invoice_total(db, inv.id)
+    payout = dict(payout)
+    payout["invoiceId"] = inv.id
+    payout["lineId"] = line_id
+    return payout
 
 
 def lock_billing_period(db: Session, period: str, locked_by: str) -> dict:
@@ -685,7 +767,7 @@ def mark_period_paid(
     if not period or len(period) != 7 or period[4] != "-":
         raise ValueError("period must be YYYY-MM")
     q = db.query(InvoiceDB).filter(InvoiceDB.billing_period == period)
-    if party_type in ("center", "doctor"):
+    if party_type in ("center", "doctor", "referrer"):
         q = q.filter(InvoiceDB.party_type == party_type)
     invoices = q.all()
     ts = now_ist_iso()
@@ -982,6 +1064,8 @@ def preview_view_count_deltas(db: Session) -> List[dict]:
     out = []
     for inv in db.query(InvoiceDB).order_by(InvoiceDB.id.asc()).all():
         if invoice_amounts_immutable(db, inv):
+            continue
+        if inv.party_type == "referrer":
             continue
         lines = [
             li for li in _invoice_lines(db, inv.id)
@@ -1487,6 +1571,7 @@ def revenue_summary(db: Session, months: int = 6) -> dict:
             sync_open_invoice_deletions(db, inv)
         center_billing = 0
         doctor_payouts = 0
+        referral_payouts = 0
         center_paid = 0
         center_unpaid = 0
         doctor_paid = 0
@@ -1511,11 +1596,14 @@ def revenue_summary(db: Session, months: int = 6) -> dict:
                     doctor_paid += amt
                 else:
                     doctor_unpaid += amt
+            elif inv.party_type == "referrer":
+                referral_payouts += amt
         return {
             "period": period,
             "centerBilling": center_billing,
             "doctorPayouts": doctor_payouts,
-            "net": center_billing - doctor_payouts,
+            "referralPayouts": referral_payouts,
+            "net": center_billing - doctor_payouts - referral_payouts,
             "centerPaid": center_paid,
             "centerPending": center_unpaid,
             "doctorPaid": doctor_paid,
@@ -1534,7 +1622,7 @@ def revenue_summary(db: Session, months: int = 6) -> dict:
         "currentMonth": current_month,
         "trend": trend,
         "assumption": (
-            "Net = center billing total minus doctor payout total for the period. "
+            "Net = center billing total minus doctor payouts and referral payouts for the period. "
             "Paid/pending use effective invoice status (overdue counted with pending unpaid)."
         ),
     }

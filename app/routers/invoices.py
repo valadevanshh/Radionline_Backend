@@ -48,7 +48,7 @@ class LockPeriodRequest(BaseModel):
 
 class MarkPeriodPaidRequest(BaseModel):
     period: str  # YYYY-MM
-    partyType: Optional[str] = None  # center | doctor | None = both
+    partyType: Optional[str] = None  # center | doctor | referrer | None = all
 
 
 def _meta(user: UserDB) -> dict:
@@ -360,10 +360,9 @@ def list_invoices(
             q = q.filter(InvoiceDB.party_id == party_id)
     elif user.role == "MANAGER":
         # Managers can view center invoices only (read-only via this list)
-        if party_type:
-            q = q.filter(InvoiceDB.party_type == party_type)
-        else:
-            q = q.filter(InvoiceDB.party_type == "center")
+        if party_type and party_type != "center":
+            raise HTTPException(status_code=403, detail="Managers can view centre invoices only")
+        q = q.filter(InvoiceDB.party_type == "center")
         if party_id:
             q = q.filter(InvoiceDB.party_id == party_id)
     else:
@@ -472,6 +471,8 @@ def _authorize_invoice_read(user: UserDB, inv: InvoiceDB, db: Optional[Session] 
     meta = _meta(user)
     if user.role == "SUPER_ADMIN":
         return
+    if inv.party_type == "referrer":
+        raise HTTPException(status_code=403, detail="Not allowed to view this invoice")
     if user.role == "MANAGER" and inv.party_type == "center":
         return
     if user.role == "CENTER" and inv.party_type == "center" and db is not None and access_svc.has_center_perm(

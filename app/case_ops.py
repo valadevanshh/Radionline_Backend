@@ -59,12 +59,13 @@ def resolve_patient_number(db: Session, supplied: Optional[str], existing: Optio
 # body parts are NOT editable here: they drive the per-study rows and billing.
 EDITABLE_CASE_FIELDS = (
     "fullName", "centerPatientId", "age", "ageUnit", "gender", "phone",
-    "referringPhysicianName", "clinicalNotes", "isUrgent", "isPortable", "studyDate",
+    "referringPhysicianName", "referralAmount", "referralAmountClear", "clinicalNotes", "isUrgent", "isPortable", "studyDate",
 )
 FIELD_LABELS = {
     "fullName": "Name", "centerPatientId": "Centre patient ID", "age": "Age", "ageUnit": "Age unit",
     "gender": "Gender", "phone": "Phone",
-    "referringPhysicianName": "Referring doctor", "clinicalNotes": "Clinical notes",
+    "referringPhysicianName": "Referring doctor", "referralAmount": "Referral amount",
+    "referralAmountClear": "Referral amount", "clinicalNotes": "Clinical notes",
     "isUrgent": "Urgent", "isPortable": "Portable", "studyDate": "Study date",
 }
 GENDERS = ("Male", "Female", "Other")
@@ -110,6 +111,7 @@ def case_details_snapshot(case: CaseDB) -> dict:
         "gender": case.gender,
         "phone": case.phone,
         "referringPhysicianName": clean_dr(case.referring_physician_name),
+        "referralAmount": meta.get("referralAmountOverride"),
         "clinicalNotes": meta.get("clinicalNotes"),
         "isUrgent": bool(case.is_urgent) if case.is_urgent is not None else bool(meta.get("isUrgent")),
         "isPortable": bool(meta.get("isPortable")),
@@ -188,6 +190,17 @@ def clean_case_details(raw: dict) -> dict:
             v = str(v).strip()[:50]
         elif k == "referringPhysicianName":
             v = " ".join(str(v).split()).upper()[:255]
+        elif k == "referralAmount":
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                raise ValueError("Referral amount must be a whole number")
+            if v < 0 or v > 1000000:
+                raise ValueError("Referral amount must be between 0 and 1000000")
+        elif k == "referralAmountClear":
+            v = bool(v)
+            if not v:
+                continue
         elif k == "clinicalNotes":
             v = str(v)
         elif k in ("isUrgent", "isPortable"):
@@ -310,6 +323,13 @@ def apply_case_details(
             row.phone = changes["phone"]
         if "referringPhysicianName" in changes:
             row.referring_physician_name = changes["referringPhysicianName"]
+        if "referralAmountClear" in changes or "referralAmount" in changes:
+            meta = dict(row.metadata_ or {})
+            if changes.get("referralAmountClear"):
+                meta.pop("referralAmountOverride", None)
+            elif "referralAmount" in changes:
+                meta["referralAmountOverride"] = changes["referralAmount"]
+            row.metadata_ = meta
         if "isUrgent" in changes:
             row.is_urgent = changes["isUrgent"]
         if "studyDate" in changes:

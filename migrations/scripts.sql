@@ -412,6 +412,28 @@ ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_by VARCHAR(100);
 ALTER TABLE studies ADD COLUMN IF NOT EXISTS signed_by_name VARCHAR(255);
 ALTER TABLE xray_reports ADD COLUMN IF NOT EXISTS is_urgent BOOLEAN DEFAULT FALSE;
 
+-- Referral people and the payout assigned for each centre (per signed report).
+CREATE TABLE IF NOT EXISTS referral_persons (
+    id VARCHAR(100) PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    phone VARCHAR(50),
+    email VARCHAR(255),
+    notes TEXT,
+    created_at VARCHAR(50) NOT NULL,
+    updated_at VARCHAR(50),
+    deleted_at VARCHAR(50)
+);
+
+CREATE TABLE IF NOT EXISTS center_referral_assignments (
+    id VARCHAR(100) PRIMARY KEY,
+    center_id VARCHAR(100) NOT NULL,
+    referral_person_id VARCHAR(100) NOT NULL,
+    amount_type VARCHAR(20) NOT NULL DEFAULT 'fixed',
+    amount_value INTEGER NOT NULL DEFAULT 0,
+    updated_at VARCHAR(50),
+    UNIQUE (center_id, referral_person_id)
+);
+
 CREATE TABLE IF NOT EXISTS case_assigned_doctors (
     case_id VARCHAR(100) NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
     doctor_id VARCHAR(100) NOT NULL,

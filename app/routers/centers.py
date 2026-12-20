@@ -236,6 +236,7 @@ async def save_center(
     # MGRPERM:save_center
     require_manager_perm(_current_user, "centers", "write")
     if _current_user.role == "MANAGER":
+        center_in.referralAssignments = None
         exists = bool(center_in.id) and db.query(CenterDB).filter(CenterDB.id == center_in.id).first() is not None
         try:
             from app.routers.approvals import create_pending_approval, announce_pending_approval, pending_response
@@ -262,6 +263,17 @@ async def save_center(
         if prev and not is_deleted(prev):
             before = snapshot_center_row(prev)
     saved = save_center_core(center_in, db)
+    if center_in.referralAssignments is not None:
+        try:
+            from app import referrals as referral_svc
+        except ImportError:
+            from app import referrals as referral_svc
+        referral_svc.ensure_referral_tables()
+        try:
+            referral_svc.replace_center_assignments(db, saved["id"], center_in.referralAssignments)
+            db.commit()
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     write_audit(
         db, actor=_current_user, entity_type="center", entity_id=saved["id"],
         action="UPDATE" if before else "CREATE", before=before,

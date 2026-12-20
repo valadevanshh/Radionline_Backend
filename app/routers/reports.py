@@ -113,6 +113,8 @@ def db_to_schema(r: ReportDB) -> dict:
         "modality": meta.get("modality", pricing.DEFAULT_STUDY_MODALITY),
         "referringPhysicianId": r.referring_physician_id,
         "referringPhysicianName": clean_dr(r.referring_physician_name),
+        "referralPersonId": meta.get("referralPersonId"),
+        "referralAmount": meta.get("referralAmountOverride"),
         "assignedDoctorId": r.assigned_doctor_id,
         "assignedDoctorName": clean_dr(r.assigned_doctor_name),
         "assignedDoctorDegree": meta.get("assignedDoctorDegree", "M.D. (Radiodiagnosis)"),
@@ -164,6 +166,8 @@ def case_to_schema(case: CaseDB) -> dict:
         "modality": meta.get("modality", pricing.DEFAULT_STUDY_MODALITY),
         "referringPhysicianId": case.referring_physician_id,
         "referringPhysicianName": clean_dr(case.referring_physician_name),
+        "referralPersonId": meta.get("referralPersonId"),
+        "referralAmount": meta.get("referralAmountOverride"),
         "assignedDoctorId": meta.get("assignedDoctorId"),
         "assignedDoctorName": clean_dr(meta.get("assignedDoctorName")),
         "assignedDoctorDegree": meta.get("assignedDoctorDegree", "M.D. (Radiodiagnosis)"),
@@ -740,8 +744,9 @@ def get_reports_dashboard(
             .all()
         )
         cb, dp = int(sums.get("center", 0) or 0), int(sums.get("doctor", 0) or 0)
+        rp = int(sums.get("referrer", 0) or 0)
         revenue = {"fromPeriod": p_from, "toPeriod": p_to, "centerBilling": cb, "doctorPayouts": dp,
-                   "net": cb - dp, "currency": pricing.CURRENCY}
+                   "referralPayouts": rp, "net": cb - dp - rp, "currency": pricing.CURRENCY}
 
     return {
         **empty,
@@ -1395,6 +1400,7 @@ async def save_report(
         except ImportError:
             from app.routers.approvals import create_pending_approval, announce_pending_approval, pending_response
         payload = report_in.model_dump() if hasattr(report_in, "model_dump") else report_in.dict()
+        payload["referralAmount"] = None
         appr = create_pending_approval(
             db, current_user, action_type="CREATE_CASE", entity_type="case", entity_id=None, payload=payload,
         )
@@ -1402,6 +1408,8 @@ async def save_report(
         return pending_response(data, "New patient record sent to the Super Admin for approval.")
     elif role != "SUPER_ADMIN":
         raise HTTPException(status_code=403, detail="Insufficient permissions")
+    if role != "SUPER_ADMIN":
+        report_in.referralAmount = None
     return await save_report_core(report_in, db)
 
 
@@ -1572,6 +1580,37 @@ async def save_report_core(report_in: ReportCreate, db: Session):
     _cpid = (getattr(report_in, "centerPatientId", None) or "").strip()[:40]
     if _cpid:
         meta_payload["centerPatientId"] = _cpid
+    # Referral payout choice for this report. A later save (sign-off) keeps the stored choice
+    # unless a new one is sent.
+    prior_case_row = db.query(CaseDB).filter(CaseDB.id == rep_id).first()
+    prev_meta = (prior_case_row.metadata_ or {}) if prior_case_row else {}
+    person_id = (getattr(report_in, "referralPersonId", None) or "").strip() or prev_meta.get("referralPersonId")
+    if not person_id:
+        try:
+            from app import referrals as referral_svc
+        except ImportError:
+            from app import referrals as referral_svc
+        try:
+            referral_svc.ensure_referral_tables()
+            _assignment, _person = referral_svc.match_assignment(
+                db, report_in.radiologyCenterId, report_in.referringPhysicianId, report_in.referringPhysicianName
+            )
+            if _person:
+                person_id = _person.id
+        except Exception:
+            person_id = None
+    if person_id:
+        meta_payload["referralPersonId"] = person_id
+        report_in.referringPhysicianId = person_id
+    if getattr(report_in, "referralAmount", None) is not None:
+        try:
+            amount = int(report_in.referralAmount)
+        except (TypeError, ValueError):
+            amount = None
+        if amount is not None and amount >= 0:
+            meta_payload["referralAmountOverride"] = amount
+    elif prev_meta.get("referralAmountOverride") is not None:
+        meta_payload["referralAmountOverride"] = prev_meta.get("referralAmountOverride")
 
     # 1. Save or update Cases table
     case_obj = db.query(CaseDB).filter(CaseDB.id == rep_id).first()
@@ -2020,6 +2059,8 @@ class CaseDetailsUpdate(BaseModel):
     gender: Optional[str] = None
     phone: Optional[str] = None
     referringPhysicianName: Optional[str] = None
+    referralAmount: Optional[int] = None
+    referralAmountClear: Optional[bool] = None
     clinicalNotes: Optional[str] = None
     isUrgent: Optional[bool] = None
     isPortable: Optional[bool] = None
@@ -2079,6 +2120,9 @@ async def update_case_details(
         raise HTTPException(status_code=403, detail="You are not allowed to edit patient records")
 
     raw = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+    if role != "SUPER_ADMIN":
+        raw.pop("referralAmount", None)
+        raw.pop("referralAmountClear", None)
     try:
         details = case_ops.clean_case_details(raw)
     except ValueError as ve:

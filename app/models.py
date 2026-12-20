@@ -217,6 +217,40 @@ class BillingPeriodLockDB(Base):
     locked_by = Column(String(255), nullable=True)
 
 
+class ReferralPersonDB(Base):
+    """A person who refers cases. Assigned to centres with a payout amount.
+    Additive table, created on first use."""
+    __tablename__ = "referral_persons"
+    __table_args__ = {'extend_existing': True}
+
+    id = Column(String(100), primary_key=True, index=True)
+    name = Column(String(255), nullable=False, index=True)
+    phone = Column(String(50), nullable=True)
+    email = Column(String(255), nullable=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(String(50), nullable=False)
+    updated_at = Column(String(50), nullable=True)
+    deleted_at = Column(String(50), nullable=True, index=True)
+
+
+class CenterReferralAssignmentDB(Base):
+    """Referral person assigned to a centre, with the payout for each referred report.
+    amount_type: fixed (INR per report) | percent (of that report's centre charge).
+    Changing a row affects new sign-offs only."""
+    __tablename__ = "center_referral_assignments"
+    __table_args__ = (
+        UniqueConstraint("center_id", "referral_person_id", name="uq_center_referral_person"),
+        {'extend_existing': True},
+    )
+
+    id = Column(String(100), primary_key=True)
+    center_id = Column(String(100), nullable=False, index=True)
+    referral_person_id = Column(String(100), nullable=False, index=True)
+    amount_type = Column(String(20), nullable=False, default="fixed")
+    amount_value = Column(Integer, nullable=False, default=0)
+    updated_at = Column(String(50), nullable=True)
+
+
 class CenterPricingDB(Base):
     """Per-centre rate card (INR) used for NEW sign-off billing only.
     No row for a centre = default rates (pricing.DEFAULT_RATES). Line items keep
@@ -234,12 +268,12 @@ class CenterPricingDB(Base):
 
 
 class InvoiceDB(Base):
-    """Monthly center charge or doctor payout invoice (immutable totals when locked)."""
+    """Monthly center charge, doctor payout, or referral payout invoice (immutable totals when locked)."""
     __tablename__ = "invoices"
     __table_args__ = {'extend_existing': True}
 
     id = Column(String(100), primary_key=True, index=True)
-    party_type = Column(String(20), nullable=False, index=True)  # center | doctor
+    party_type = Column(String(20), nullable=False, index=True)  # center | doctor | referrer
     party_id = Column(String(100), nullable=False, index=True)
     party_name = Column(String(255), nullable=False)
     billing_period = Column(String(7), nullable=False, index=True)  # YYYY-MM IST
