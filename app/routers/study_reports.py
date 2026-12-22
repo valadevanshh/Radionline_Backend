@@ -346,6 +346,13 @@ def enrich_case_item(
         item["isUrgent"] = bool(case.is_urgent)
     elif any(s.is_urgent for s in studies if s.is_urgent is not None):
         item["isUrgent"] = True
+    # History attachments live on the case. Study-only payloads do not carry them,
+    # and the viewer needs them after a doctor accepts the case.
+    if case is not None and not item.get("clinicalHistoryImages"):
+        cmeta = case.metadata_ or {}
+        history = cmeta.get("clinicalHistoryImages")
+        if history:
+            item["clinicalHistoryImages"] = file_storage.public_url_list(history)
     return item
 
 
