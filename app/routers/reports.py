@@ -2096,6 +2096,19 @@ async def update_case_details(
             from app.routers.approvals import create_pending_approval, announce_pending_approval, pending_response
         staged_images = case_ops.store_added_images(case.id, add_images)
         payload = {**before, **details, "patientNumber": case.patient_number, "id": case.id}
+        new_date = details.get("studyDate")
+        if not new_date and isinstance(details.get("studyDates"), dict) and details.get("studyDates"):
+            dated = set(details["studyDates"].values())
+            if len(dated) == 1:
+                new_date = next(iter(dated))
+        if new_date and ("studyDate" in changes or "studyDates" in changes):
+            payload["studyDate"] = case_ops.normalize_study_date(new_date)
+            payload["uploadedAt"] = case_ops.shift_timestamp_to_study_date(before.get("uploadedAt"), new_date)
+            payload["completedAt"] = (
+                case_ops.shift_timestamp_to_study_date(before.get("completedAt"), new_date)
+                if before.get("completedAt") else None
+            )
+            payload["reportDate"] = case_ops.study_date_iso(new_date)
         if staged_images:
             payload["addImages"] = staged_images
         appr = create_pending_approval(

@@ -100,6 +100,21 @@ def _snapshot_case(case_id: str, db: Session) -> Optional[dict]:
         "isUrgent": bool(c.is_urgent) if c.is_urgent is not None else bool(meta.get("isUrgent", False)),
         "isPortable": bool(meta.get("isPortable", False)),
         "studyDate": c.study_date,
+        "studyDates": {
+            s.id: (s.metadata_ or {}).get("studyDate") or c.study_date
+            for s in db.query(StudyDB).filter(StudyDB.case_id == case_id).all()
+        },
+        "studyLabels": {
+            s.id: s.body_part
+            for s in db.query(StudyDB).filter(StudyDB.case_id == case_id).all()
+        },
+        "uploadedAt": c.created_at,
+        "completedAt": max((s.signed_at for s in db.query(StudyDB).filter(StudyDB.case_id == case_id).all() if s.signed_at), default=None),
+        "reportDate": next((
+            ((s.metadata_ or {}).get("reportDate") or (str(s.signed_at)[:10] if s.signed_at else None))
+            for s in db.query(StudyDB).filter(StudyDB.case_id == case_id).all()
+            if (s.metadata_ or {}).get("reportDate") or s.signed_at
+        ), None),
         "bodyParts": meta.get("bodyParts", []),
         "modality": meta.get("modality") or (st.modality if st else None),
         "clinicalNotes": meta.get("clinicalNotes") or (st.clinical_notes if st else None),
