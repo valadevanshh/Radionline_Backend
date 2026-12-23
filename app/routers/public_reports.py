@@ -23,6 +23,13 @@ router = APIRouter(prefix="/public", tags=["Public reports"])
 NOT_FOUND = "This report link is not valid or has been withdrawn."
 
 
+def _study_report_title(modality, body_part) -> str:
+    """Public header uses the centre-selected study label, including the view."""
+    mod = str(modality or "X-Ray").strip().upper() or "X-RAY"
+    part = str(body_part or "").strip().upper()
+    return f"{mod} — {part}" if part else mod
+
+
 def short_report_id(value: str | None) -> str:
     """Six-character printed report reference ("3F0AE1"): FNV-1a 32-bit of the study id,
     last 6 hex digits, upper case. Must match shortReportId() in the frontend print-helper."""
@@ -95,7 +102,7 @@ def get_public_report(token: str, response: Response, db: Session = Depends(get_
         "study": {
             "modality": modality,
             "bodyPart": study.body_part,
-            "title": smeta.get("title") or f"{str(modality).upper()} {study.body_part}".strip(),
+            "title": _study_report_title(modality, study.body_part),
             "technique": study.technique or f"{modality} - {study.body_part}",
             "findings": study.findings or "",
             "impression": study.impression or "",
