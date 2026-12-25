@@ -355,6 +355,15 @@ async def _apply_approved(appr: PendingApprovalDB, p: dict, db: Session, reviewe
             except ValueError as ve:
                 raise HTTPException(status_code=400, detail=str(ve))
             before, changes, added = case_ops.apply_case_details(db, case, details, p.get("addImages"))
+            if any(key in changes for key in ("referralAmount", "referralAmountClear", "referringPhysicianName")):
+                try:
+                    from app import billing as billing_svc
+                except ImportError:
+                    from app import billing as billing_svc
+                try:
+                    billing_svc.refresh_referral_payout_for_case(db, case.id)
+                except ValueError as be:
+                    raise HTTPException(status_code=409, detail=str(be))
             note = case_ops.describe_changes(before, changes, added)
             if note:
                 case_ops.add_edit_note(

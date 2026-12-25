@@ -337,6 +337,13 @@ def apply_case_details(
         row.metadata_ = _apply_meta(row.metadata_)
         flag_modified(row, "metadata_")
 
+    if "referringPhysicianName" in changes:
+        try:
+            from app import referrals as referral_svc
+        except ImportError:
+            from app import referrals as referral_svc
+        referral_svc.sync_case_referral_person(db, case)
+
     now = _now_iso()
     history_field_changes = {k: changes[k] for k in _HISTORY_FIELDS if k in changes}
     for st in studies:

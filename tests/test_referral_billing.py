@@ -155,6 +155,92 @@ check("sign second report", r.status_code == 200, r.text)
 ref_inv = c.get("/api/invoices", headers=SA, params={"partyType": "referrer", "partyId": person_id}).json()
 check("monthly referral invoice adds later centre amount", ref_inv and ref_inv[0]["totalAmount"] == 80, ref_inv)
 
+# Editing the report amount after sign-off must rewrite the open invoice line.
+edit = c.patch(f"/api/reports/{case_id}", headers=SA, json={"referralAmount": 10})
+check("edit signed report referral amount", edit.status_code == 200 and edit.json().get("report", {}).get("referralAmount") == 10, edit.text)
+ref_inv = c.get("/api/invoices", headers=SA, params={"partyType": "referrer", "partyId": person_id}).json()
+check("open referral invoice follows the edited amount", ref_inv and ref_inv[0]["totalAmount"] == 65, ref_inv)
+
+# 10% of a two-view ₹45 charge is ₹4.50, which rounds up to ₹5.
+r = c.put(f"/api/centers/{center_id}/referral-assignments", headers=SA, json=[
+    {"referralPersonId": person_id, "amountType": "percent", "amountValue": 10},
+])
+check("switch centre amount to 10 percent", r.status_code == 200, r.text)
+r = c.post("/api/reports", headers=SA, json={
+    "fullName": "FAKE PATIENT THREE",
+    "patientNumber": "",
+    "age": 42,
+    "gender": "Female",
+    "phone": "9000000077",
+    "radiologyCenterId": center_id,
+    "radiologyCenterName": "ignored",
+    "referringPhysicianId": person_id,
+    "referringPhysicianName": "DR. MEHTA",
+    "referralPersonId": person_id,
+    "assignedDoctorIds": ["ALL"],
+    "status": "Pending",
+    "studyDate": "09-11-2026",
+    "modality": "X-Ray",
+    "bodyParts": ["RIGHT HAND"],
+    "studyUploads": [{"bodyPart": "RIGHT HAND", "images": [], "views": ["AP", "OBLIQUE"]}],
+})
+check("upload two-view report", r.status_code == 200, r.text)
+case3 = r.json()["id"]
+c.post(f"/api/reports/{case3}/claim", headers=DOC, json={"doctorId": doctor_id, "doctorName": "Ann Ray"})
+study3 = c.get(f"/api/reports/{case3}", headers=SA).json()["studies"][0]["id"]
+signed3 = c.post(f"/api/reports/{case3}/studies/{study3}/sign", headers=DOC, json={"findings": "Normal.", "impression": "Normal."})
+check("sign two-view report", signed3.status_code == 200, signed3.text)
+payout3 = ((signed3.json() or {}).get("billing") or {}).get("referralPayout") or {}
+check("half rupee percent rounds up", payout3.get("amount") == 5, payout3)
+ref_inv = c.get("/api/invoices", headers=SA, params={"partyType": "referrer", "partyId": person_id}).json()
+check("monthly invoice includes rounded percent", ref_inv and ref_inv[0]["totalAmount"] == 70, ref_inv)
+
+# A referral cut saved with a new referring name must pay on sign-off.
+cut = c.post(f"/api/centers/{center_id}/referrers", headers=SA, json={
+    "name": "DR. KAPOOR",
+    "hasCut": True,
+    "cutType": "fixed",
+    "cutValue": 20,
+})
+check("save referring doctor with a cut", cut.status_code == 200 and cut.json().get("referralPersonId"), cut.text)
+kapoor_id = cut.json()["referralPersonId"]
+r = c.post("/api/reports", headers=SA, json={
+    "fullName": "FAKE PATIENT FOUR",
+    "patientNumber": "",
+    "age": 43,
+    "gender": "Male",
+    "phone": "9000000066",
+    "radiologyCenterId": center_id,
+    "radiologyCenterName": "ignored",
+    "referringPhysicianId": "ref-doc-1",
+    "referringPhysicianName": "DR. KAPOOR",
+    "assignedDoctorIds": ["ALL"],
+    "status": "Pending",
+    "studyDate": "10-11-2026",
+    "modality": "X-Ray",
+    "bodyParts": ["CHEST PA"],
+    "studyUploads": [{"bodyPart": "CHEST PA", "images": [], "views": ["PA"]}],
+})
+check("upload report for the new referring doctor", r.status_code == 200, r.text)
+case4 = r.json()["id"]
+c.post(f"/api/reports/{case4}/claim", headers=DOC, json={"doctorId": doctor_id, "doctorName": "Ann Ray"})
+study4 = c.get(f"/api/reports/{case4}", headers=SA).json()["studies"][0]["id"]
+signed4 = c.post(f"/api/reports/{case4}/studies/{study4}/sign", headers=DOC, json={"findings": "Normal.", "impression": "Normal."})
+payout4 = ((signed4.json() or {}).get("billing") or {}).get("referralPayout") or {}
+check("saved referral cut pays on sign-off", payout4.get("amount") == 20 and payout4.get("referralPersonId") == kapoor_id, payout4)
+
+ren = c.put(f"/api/referral-persons/{person_id}", headers=SA, json={"name": "Shah"})
+check("rename referral person", ren.status_code == 200 and ren.json()["name"] == "DR. SHAH", ren.text)
+names = [row.get("name") for row in c.get(f"/api/centers/{center_id}/referrers", headers=SA).json()]
+check("rename replaces the old centre name", "DR. SHAH" in names and "DR. MEHTA" not in names, names)
+
+dele = c.delete(f"/api/referral-persons/{person_id}", headers=SA)
+check("delete referral person", dele.status_code == 204, dele.text)
+names = [row.get("name") for row in c.get(f"/api/centers/{center_id}/referrers", headers=SA).json()]
+check("delete removes the centre name", "DR. SHAH" not in names and "DR. KAPOOR" in names, names)
+past = c.get("/api/invoices", headers=SA, params={"partyType": "referrer", "partyId": person_id}).json()
+check("past referral invoice stays after delete", past and past[0]["totalAmount"] == 70, past)
+
 failed = [n for n, ok in results if not ok]
 print(f"{len(results) - len(failed)}/{len(results)} passed")
 if failed:

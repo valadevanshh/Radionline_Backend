@@ -2149,6 +2149,16 @@ async def update_case_details(
         return pending_response(data, "Edit sent to the Super Admin for review. It will show once approved (In Review).")
 
     before, applied, added = case_ops.apply_case_details(db, case, details, add_images)
+    if any(key in applied for key in ("referralAmount", "referralAmountClear", "referringPhysicianName")):
+        try:
+            from app import billing as billing_svc
+        except ImportError:
+            from app import billing as billing_svc
+        try:
+            billing_svc.refresh_referral_payout_for_case(db, case.id)
+        except ValueError as be:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(be))
     case_ops.add_edit_note(db, case, current_user, case_ops.describe_changes(before, applied, added))
     db.commit()
     item = _report_item(db, case.id)

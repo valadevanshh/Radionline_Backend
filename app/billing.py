@@ -658,6 +658,156 @@ def _accrue_referral_payout(
     return payout
 
 
+def billed_center_charge_for_case(db: Session, case_id: str) -> int:
+    """Centre charge already written for this report, including prepaid wallet lines."""
+    rows = (
+        db.query(InvoiceLineItemDB, InvoiceDB)
+        .join(InvoiceDB, InvoiceDB.id == InvoiceLineItemDB.invoice_id)
+        .filter(InvoiceLineItemDB.case_id == case_id, InvoiceDB.party_type == "center")
+        .all()
+    )
+    total = 0
+    for line, _inv in rows:
+        if line_item_status(line) == EXCLUDED_DELETED:
+            continue
+        total += int(line.amount or 0)
+    return total
+
+
+def _case_billing_period(db: Session, case_id: str) -> Optional[str]:
+    row = (
+        db.query(InvoiceDB.billing_period)
+        .join(InvoiceLineItemDB, InvoiceLineItemDB.invoice_id == InvoiceDB.id)
+        .filter(InvoiceLineItemDB.case_id == case_id)
+        .first()
+    )
+    return row[0] if row else None
+
+
+def _referral_lines_for_case(db: Session, case_id: str) -> list:
+    return (
+        db.query(InvoiceLineItemDB, InvoiceDB)
+        .join(InvoiceDB, InvoiceDB.id == InvoiceLineItemDB.invoice_id)
+        .filter(InvoiceLineItemDB.case_id == case_id, InvoiceDB.party_type == "referrer")
+        .all()
+    )
+
+
+def refresh_referral_payout_for_case(db: Session, case_id: str) -> Optional[dict]:
+    """Rewrite the referral invoice line after a signed report's referral choice changes.
+
+    The billing month stays the month the report was signed. A locked or paid
+    referral invoice is left unchanged, and the edit is refused.
+    """
+    if not case_already_billed(db, case_id):
+        return None
+    case = db.query(CaseDB).filter(CaseDB.id == case_id).first()
+    if not case:
+        return None
+    period = _case_billing_period(db, case_id)
+    if not period:
+        return None
+    if is_period_locked(db, period):
+        raise ValueError(
+            f"Billing for {period_label(period)} is locked, so this referral amount can't be changed."
+        )
+
+    existing = _referral_lines_for_case(db, case_id)
+    for line, inv in existing:
+        if inv.locked or (inv.status or "").lower() == "paid" or is_period_locked(db, inv.billing_period):
+            raise ValueError("This referral invoice is already paid or locked, so the amount can't be changed.")
+
+    center_charge = billed_center_charge_for_case(db, case_id)
+    try:
+        from app import referrals as referral_svc
+    except ImportError:
+        from app import referrals as referral_svc
+    referral_svc.ensure_referral_tables()
+    payout = referral_svc.payout_for_case(db, case, center_charge)
+    amount = int((payout or {}).get("amount") or 0)
+    touched = set()
+
+    if not payout or amount <= 0:
+        for line, inv in existing:
+            db.delete(line)
+            touched.add(inv.id)
+        db.flush()
+        for invoice_id in touched:
+            _recompute_invoice_total(db, invoice_id)
+        return payout
+
+    studies = billing_ordered_studies(db, case_id)
+    study = studies[0] if studies else None
+    same = [
+        (line, inv) for line, inv in existing
+        if inv.party_id == payout["referralPersonId"]
+    ]
+    if same and len(existing) == 1:
+        line, inv = same[0]
+        line.amount = amount
+        line.unit_amount = amount
+        line.doctor_name = payout["name"]
+        line.description = f"Referral report: {case.full_name} ({len(studies)} stud{'y' if len(studies) == 1 else 'ies'})"
+        db.flush()
+        _recompute_invoice_total(db, inv.id)
+        payout = dict(payout)
+        payout["invoiceId"] = inv.id
+        payout["lineId"] = line.id
+        return payout
+
+    for line, inv in existing:
+        db.delete(line)
+        touched.add(inv.id)
+    db.flush()
+    for invoice_id in touched:
+        _recompute_invoice_total(db, invoice_id)
+
+    inv = _get_or_create_open_invoice(
+        db,
+        party_type="referrer",
+        party_id=payout["referralPersonId"],
+        party_name=payout["name"],
+        period=period,
+    )
+    study_id = study.id if study else case_id
+    line_id = _bounded_id(f"ili-r-{case.id}-{study_id}", "ili-r")
+    # A previous line for this report may have used the same id before the flush removed it.
+    if db.query(InvoiceLineItemDB).filter(InvoiceLineItemDB.id == line_id).first():
+        line_id = _bounded_id(f"ili-r-{case.id}-{study_id}-{int(time.time() * 1000)}", "ili-r")
+    service_date = case.study_date or now_ist().strftime("%d-%m-%Y")
+    db.add(InvoiceLineItemDB(
+        id=line_id,
+        invoice_id=inv.id,
+        paired_line_item_id=None,
+        billing_event_id=f"be-ref-{case.id}-{int(time.time() * 1000)}",
+        case_id=case.id,
+        study_id=study_id,
+        study_index=1,
+        service_date=service_date,
+        description=f"Referral report: {case.full_name} ({len(studies)} stud{'y' if len(studies) == 1 else 'ies'})",
+        modality=study.modality if study else None,
+        body_part=study.body_part if study else None,
+        patient_number=case.patient_number,
+        patient_name=case.full_name,
+        center_id=case.radiology_center_id,
+        center_name=case.radiology_center_name,
+        doctor_id=None,
+        doctor_name=payout["name"],
+        unit_amount=amount,
+        quantity=1,
+        amount=amount,
+        currency=pricing.CURRENCY,
+        created_at=now_ist_iso(),
+        status=ACTIVE,
+    ))
+    db.flush()
+    _recompute_invoice_total(db, inv.id)
+    payout = dict(payout)
+    payout["invoiceId"] = inv.id
+    payout["lineId"] = line_id
+    return payout
+
+
 def lock_billing_period(db: Session, period: str, locked_by: str) -> dict:
     """Finalize all invoices for YYYY-MM so totals cannot change."""
     if not period or len(period) != 7 or period[4] != "-":

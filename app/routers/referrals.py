@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import CenterDB, CenterReferralAssignmentDB, ReferralPersonDB, UserDB
+from app.models import CenterDB, CenterReferralAssignmentDB, InvoiceDB, ReferralPersonDB, UserDB
 from app.security import get_current_user, require_roles
 from app import access as access_svc
 from app import referrals as referral_svc
@@ -115,6 +115,18 @@ def update_referral_person(
     ]
     for center_id in center_ids:
         referral_svc.sync_center_referrer_names(db, center_id)
+    open_invoices = (
+        db.query(InvoiceDB)
+        .filter(
+            InvoiceDB.party_type == "referrer",
+            InvoiceDB.party_id == person_id,
+            InvoiceDB.locked.is_(False),
+        )
+        .all()
+    )
+    for inv in open_invoices:
+        if (inv.status or "").lower() != "paid":
+            inv.party_name = name
     db.commit()
     db.refresh(row)
     return referral_svc.person_to_dict(row)
@@ -131,9 +143,18 @@ def delete_referral_person(
     if not row:
         raise HTTPException(status_code=404, detail="Referral person not found")
     row.deleted_at = referral_svc.now_iso()
+    center_ids = [
+        r.center_id
+        for r in db.query(CenterReferralAssignmentDB).filter(
+            CenterReferralAssignmentDB.referral_person_id == person_id
+        ).all()
+    ]
     db.query(CenterReferralAssignmentDB).filter(
         CenterReferralAssignmentDB.referral_person_id == person_id
     ).delete()
+    db.flush()
+    for center_id in center_ids:
+        referral_svc.sync_center_referrer_names(db, center_id)
     db.commit()
     return None
 
