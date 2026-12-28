@@ -233,6 +233,17 @@ def _current_entity_snapshot(entity_type: str, entity_id: Optional[str], action_
     return None
 
 
+def _without_referral_amount(data):
+    """Approval payloads are shown to the requesting centre or manager. Payout amounts stay off them."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    out.pop("referralAmount", None)
+    out.pop("referralAmountClear", None)
+    out.pop("referralAmountOverride", None)
+    return out
+
+
 def db_to_schema(a: PendingApprovalDB, before: Optional[dict] = None) -> dict:
     return {
         "id": a.id,
@@ -241,8 +252,8 @@ def db_to_schema(a: PendingApprovalDB, before: Optional[dict] = None) -> dict:
         "actionType": a.action_type,
         "entityType": a.entity_type,
         "entityId": a.entity_id,
-        "payload": _redact_sensitive(a.payload or {}),
-        "before": _redact_sensitive(before) if before is not None else None,
+        "payload": _without_referral_amount(_redact_sensitive(a.payload or {})),
+        "before": _without_referral_amount(_redact_sensitive(before)) if before is not None else None,
         "status": a.status,
         "rejectionReason": a.rejection_reason,
         "createdAt": a.created_at,
@@ -327,13 +338,17 @@ async def submit_approval(
     db: Session = Depends(get_db),
     _user: UserDB = Depends(require_roles("MANAGER", "SUPER_ADMIN")),
 ):
+    payload = req.payload
+    if _user.role != "SUPER_ADMIN" and isinstance(payload, dict):
+        payload = _without_referral_amount(payload)
+        payload.pop("referralAssignments", None)
     appr = create_pending_approval(
         db,
         _user,
         action_type=req.actionType,
         entity_type=req.entityType,
         entity_id=req.entityId,
-        payload=req.payload,
+        payload=payload,
     )
     return await announce_pending_approval(db, appr, _user)
 
@@ -370,6 +385,15 @@ async def _apply_approved(appr: PendingApprovalDB, p: dict, db: Session, reviewe
             except ValueError as ve:
                 raise HTTPException(status_code=400, detail=str(ve))
             before, changes, added = case_ops.apply_case_details(db, case, details, p.get("addImages"))
+            if any(key in changes for key in ("referralAmount", "referralAmountClear", "referringPhysicianName")):
+                try:
+                    from app import billing as billing_svc
+                except ImportError:
+                    from app import billing as billing_svc
+                try:
+                    billing_svc.refresh_referral_payout_for_case(db, case.id)
+                except ValueError as be:
+                    raise HTTPException(status_code=409, detail=str(be))
             note = case_ops.describe_changes(before, changes, added)
             if note:
                 case_ops.add_edit_note(
@@ -1079,7 +1103,7 @@ def _apply_center_action(action_type: str, entity_id: Optional[str], p: dict, db
             subfolder="header",
             filename_hint="header.png",
         ),
-        "letterheadMode": p.get("letterheadMode") or "full-page",
+        "letterheadMode": p.get("letterheadMode") or (None if c else "full-page"),
         "letterheads": [
             {
                 **item,

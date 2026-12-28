@@ -188,7 +188,11 @@ def list_referrers(center_id: str, db: Session = Depends(get_db), current_user: 
     c = db.query(CenterDB).filter(CenterDB.id == center_id).first()
     if not c:
         raise HTTPException(status_code=404, detail="Center not found")
-    return _referrers(c)
+    try:
+        from app import referrals as referral_svc
+    except ImportError:
+        from app import referrals as referral_svc
+    return referral_svc.public_referrers(_referrers(c), current_user.role)
 
 
 @router.post("/{center_id}/referrers")
@@ -207,14 +211,36 @@ def add_referrer(center_id: str, body: ReferrerIn, db: Session = Depends(get_db)
     name = " ".join((body.name or "").split()).upper()[:120]
     if not name:
         raise HTTPException(status_code=400, detail="Referring doctor name is required")
-    entry = {"name": name, "hasCut": bool(body.hasCut), "cutType": None, "cutValue": None}
-    if body.hasCut:
+    # Only the Super Admin sets a payout. A centre can save the name for later reports.
+    if body.hasCut and current_user.role == "SUPER_ADMIN":
         if body.cutType not in ("percent", "fixed"):
             raise HTTPException(status_code=400, detail="Choose % or fixed amount for the referral cut")
-        v = float(body.cutValue or 0)
-        if v < 0 or (body.cutType == "percent" and v > 100):
-            raise HTTPException(status_code=400, detail="Invalid referral cut")
-        entry.update(cutType=body.cutType, cutValue=round(v, 2))
+        try:
+            from app import referrals as referral_svc
+        except ImportError:
+            from app import referrals as referral_svc
+        referral_svc.ensure_referral_tables()
+        try:
+            kind, value = referral_svc.validate_amount(body.cutType, body.cutValue)
+            person = referral_svc.ensure_person_for_name(db, name)
+            saved = referral_svc.upsert_center_assignment(db, center_id, person.id, kind, value)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        db.commit()
+        return {
+            "name": person.name,
+            "referralPersonId": person.id,
+            "hasCut": value > 0,
+            "cutType": kind if value > 0 else None,
+            "cutValue": value if value > 0 else None,
+            "amountType": saved["amountType"],
+            "amountValue": saved["amountValue"],
+        }
+    entry = {"name": name, "hasCut": False, "cutType": None, "cutValue": None}
+    for existing in _referrers(c):
+        if isinstance(existing, dict) and (existing.get("name") or "").upper() == name and existing.get("referralPersonId"):
+            # Keep the Super Admin's saved payout link when the same name is saved again.
+            return entry
     items = [r for r in _referrers(c) if (r.get("name") or "").upper() != name]
     items.append(entry)
     meta = dict(c.metadata_ or {})
@@ -236,6 +262,7 @@ async def save_center(
     # MGRPERM:save_center
     require_manager_perm(_current_user, "centers", "write")
     if _current_user.role == "MANAGER":
+        center_in.referralAssignments = None
         exists = bool(center_in.id) and db.query(CenterDB).filter(CenterDB.id == center_in.id).first() is not None
         try:
             from app.routers.approvals import create_pending_approval, announce_pending_approval, pending_response
@@ -262,6 +289,17 @@ async def save_center(
         if prev and not is_deleted(prev):
             before = snapshot_center_row(prev)
     saved = save_center_core(center_in, db)
+    if center_in.referralAssignments is not None:
+        try:
+            from app import referrals as referral_svc
+        except ImportError:
+            from app import referrals as referral_svc
+        referral_svc.ensure_referral_tables()
+        try:
+            referral_svc.replace_center_assignments(db, saved["id"], center_in.referralAssignments)
+            db.commit()
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     write_audit(
         db, actor=_current_user, entity_type="center", entity_id=saved["id"],
         action="UPDATE" if before else "CREATE", before=before,

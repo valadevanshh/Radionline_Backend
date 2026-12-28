@@ -59,12 +59,13 @@ def resolve_patient_number(db: Session, supplied: Optional[str], existing: Optio
 # body parts are NOT editable here: they drive the per-study rows and billing.
 EDITABLE_CASE_FIELDS = (
     "fullName", "centerPatientId", "age", "ageUnit", "gender", "phone",
-    "referringPhysicianName", "clinicalNotes", "isUrgent", "isPortable", "studyDate",
+    "referringPhysicianName", "referralAmount", "referralAmountClear", "clinicalNotes", "isUrgent", "isPortable", "studyDate",
 )
 FIELD_LABELS = {
     "fullName": "Name", "centerPatientId": "Centre patient ID", "age": "Age", "ageUnit": "Age unit",
     "gender": "Gender", "phone": "Phone",
-    "referringPhysicianName": "Referring doctor", "clinicalNotes": "Clinical notes",
+    "referringPhysicianName": "Referring doctor", "referralAmount": "Referral amount",
+    "referralAmountClear": "Referral amount", "clinicalNotes": "Clinical notes",
     "isUrgent": "Urgent", "isPortable": "Portable", "studyDate": "Study date",
 }
 GENDERS = ("Male", "Female", "Other")
@@ -110,6 +111,7 @@ def case_details_snapshot(case: CaseDB) -> dict:
         "gender": case.gender,
         "phone": case.phone,
         "referringPhysicianName": clean_dr(case.referring_physician_name),
+        "referralAmount": meta.get("referralAmountOverride"),
         "clinicalNotes": meta.get("clinicalNotes"),
         "isUrgent": bool(case.is_urgent) if case.is_urgent is not None else bool(meta.get("isUrgent")),
         "isPortable": bool(meta.get("isPortable")),
@@ -256,6 +258,17 @@ def clean_case_details(raw: dict) -> dict:
             v = str(v).strip()[:50]
         elif k == "referringPhysicianName":
             v = " ".join(str(v).split()).upper()[:255]
+        elif k == "referralAmount":
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                raise ValueError("Referral amount must be a whole number")
+            if v < 0 or v > 1000000:
+                raise ValueError("Referral amount must be between 0 and 1000000")
+        elif k == "referralAmountClear":
+            v = bool(v)
+            if not v:
+                continue
         elif k == "clinicalNotes":
             v = str(v)
         elif k in ("isUrgent", "isPortable"):
@@ -277,6 +290,9 @@ def changed_fields(before: dict, details: dict) -> dict:
             diff = {sid: d for sid, d in (v or {}).items() if sid in prev and prev.get(sid) != d}
             if diff:
                 out[k] = diff
+        elif k == "referralAmountClear":
+            if v and before.get("referralAmount") is not None:
+                out[k] = v
         elif before.get(k) != v:
             out[k] = v
     return out
@@ -298,6 +314,10 @@ def describe_changes(before: dict, changes: dict, added_images: int = 0) -> str:
             prev = before.get("studyDates") or {}
             for sid, d in v.items():
                 parts.append(f"Study date ({(before.get('studyLabels') or {}).get(sid, sid)}): {_fmt(prev.get(sid))} -> {_fmt(d)}")
+            continue
+        if k in ("referralAmount", "referralAmountClear"):
+            # The case chat is visible to the centre and the doctor. The amount stays Super Admin only.
+            parts.append("Referral amount updated")
             continue
         parts.append(f"{FIELD_LABELS.get(k, k)}: {_fmt(before.get(k))} -> {_fmt(v)}")
     if "studyDate" in changes or "studyDates" in changes:
@@ -380,6 +400,13 @@ def apply_case_details(
             row.phone = changes["phone"]
         if "referringPhysicianName" in changes:
             row.referring_physician_name = changes["referringPhysicianName"]
+        if "referralAmountClear" in changes or "referralAmount" in changes:
+            meta = dict(row.metadata_ or {})
+            if changes.get("referralAmountClear"):
+                meta.pop("referralAmountOverride", None)
+            elif "referralAmount" in changes:
+                meta["referralAmountOverride"] = changes["referralAmount"]
+            row.metadata_ = meta
         if "isUrgent" in changes:
             row.is_urgent = changes["isUrgent"]
         if "studyDate" in changes:
@@ -402,6 +429,12 @@ def apply_case_details(
         if report:
             report.study_date = only
             report.created_at = shift_timestamp_to_study_date(report.created_at, only)
+    if "referringPhysicianName" in changes:
+        try:
+            from app import referrals as referral_svc
+        except ImportError:
+            from app import referrals as referral_svc
+        referral_svc.sync_case_referral_person(db, case)
 
     now = _now_iso()
     history_field_changes = {k: changes[k] for k in _HISTORY_FIELDS if k in changes}

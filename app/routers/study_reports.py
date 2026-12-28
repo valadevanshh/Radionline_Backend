@@ -47,6 +47,14 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _public_report(payload, role):
+    try:
+        from app.referrals import redact_referral_amount
+    except ImportError:
+        from app.referrals import redact_referral_amount
+    return redact_referral_amount(payload, role)
+
+
 def usable_signature_path(value) -> Optional[str]:
     """A stored/served signature image, or None (placeholder images are not a signature)."""
     raw = str(value or "").strip()
@@ -544,7 +552,7 @@ async def finalize_case_if_complete(db: Session, case: CaseDB, studies: list) ->
     # A billing failure (e.g. 409 locked period) therefore sends nothing.
     completed_event = None
     if not already_complete:
-        completed_event = {"type": "REPORT_COMPLETED", "report": payload}
+        completed_event = {"type": "REPORT_COMPLETED", "report": _public_report(payload, None)}
 
     # Billing runs inside a SAVEPOINT: an unexpected billing error rolls back only the
     # billing rows, so the doctor's signed report is still saved (logged loudly and
@@ -678,7 +686,7 @@ async def save_study_draft(
             "technique": study.technique,
             "templateId": study.template_id,
         },
-        "report": item,
+        "report": _public_report(item, current_user.role),
     }
 
 
@@ -749,7 +757,7 @@ async def sign_study_report(
             "signedStudyCount": signed,
             "studyCount": total,
             "pendingStudyCount": max(0, total - signed),
-            "report": out_report,
+            "report": _public_report(out_report, current_user.role),
         }
     apply_study_payload(study, payload)
     if not (study.findings and str(study.findings).strip()) and not (
@@ -809,7 +817,7 @@ async def sign_study_report(
             "studyId": study.id,
             "signedStudyCount": signed,
             "studyCount": total,
-            "report": out_report,
+            "report": _public_report(out_report, None),
         })
 
     return {
@@ -825,7 +833,7 @@ async def sign_study_report(
         "signedStudyCount": signed,
         "studyCount": total,
         "pendingStudyCount": max(0, total - signed),
-        "billing": finalize.get("billing"),
+        "billing": _public_report({"billing": finalize.get("billing")}, current_user.role).get("billing"),
         "notified": finalize.get("notified"),
-        "report": out_report,
+        "report": _public_report(out_report, current_user.role),
     }

@@ -113,6 +113,8 @@ def db_to_schema(r: ReportDB) -> dict:
         "modality": meta.get("modality", pricing.DEFAULT_STUDY_MODALITY),
         "referringPhysicianId": r.referring_physician_id,
         "referringPhysicianName": clean_dr(r.referring_physician_name),
+        "referralPersonId": meta.get("referralPersonId"),
+        "referralAmount": meta.get("referralAmountOverride"),
         "assignedDoctorId": r.assigned_doctor_id,
         "assignedDoctorName": clean_dr(r.assigned_doctor_name),
         "assignedDoctorDegree": meta.get("assignedDoctorDegree", "M.D. (Radiodiagnosis)"),
@@ -164,6 +166,8 @@ def case_to_schema(case: CaseDB) -> dict:
         "modality": meta.get("modality", pricing.DEFAULT_STUDY_MODALITY),
         "referringPhysicianId": case.referring_physician_id,
         "referringPhysicianName": clean_dr(case.referring_physician_name),
+        "referralPersonId": meta.get("referralPersonId"),
+        "referralAmount": meta.get("referralAmountOverride"),
         "assignedDoctorId": meta.get("assignedDoctorId"),
         "assignedDoctorName": clean_dr(meta.get("assignedDoctorName")),
         "assignedDoctorDegree": meta.get("assignedDoctorDegree", "M.D. (Radiodiagnosis)"),
@@ -542,6 +546,11 @@ def get_my_work(
     start = (page - 1) * page_size
     page_rows = items_meta[start : start + page_size]
     items = [_case_work_item(db, case, st_list) for case, st_list, _wd, _ca in page_rows]
+    try:
+        from app.referrals import redact_referral_amount
+    except ImportError:
+        from app.referrals import redact_referral_amount
+    items = [redact_referral_amount(item, current_user.role) for item in items]
 
     centers_in_work = sorted(
         {
@@ -740,8 +749,9 @@ def get_reports_dashboard(
             .all()
         )
         cb, dp = int(sums.get("center", 0) or 0), int(sums.get("doctor", 0) or 0)
+        rp = int(sums.get("referrer", 0) or 0)
         revenue = {"fromPeriod": p_from, "toPeriod": p_to, "centerBilling": cb, "doctorPayouts": dp,
-                   "net": cb - dp, "currency": pricing.CURRENCY}
+                   "referralPayouts": rp, "net": cb - dp - rp, "currency": pricing.CURRENCY}
 
     return {
         **empty,
@@ -1185,6 +1195,11 @@ def get_reports(
         cases = query.limit(eff_page_size).all()
 
     items = _load_case_items(cases, db)
+    try:
+        from app.referrals import redact_referral_amount
+    except ImportError:
+        from app.referrals import redact_referral_amount
+    items = [redact_referral_amount(item, current_user.role) for item in items]
 
     # Frozen centre list: strip report content so findings never leave the API.
     centre_frozen = False
@@ -1309,13 +1324,21 @@ def get_report(
         if c:
             studies = case_studies_ordered(db, c.id)
             item = enrich_case_item(item, c, studies)
-        return item
+        try:
+            from app.referrals import redact_referral_amount
+        except ImportError:
+            from app.referrals import redact_referral_amount
+        return redact_referral_amount(item, current_user.role)
     c = db.query(CaseDB).filter(CaseDB.id == report.id).first()
     item = db_to_schema(report)
     if c:
         studies = case_studies_ordered(db, c.id)
         item = enrich_case_item(item, c, studies)
-    return item
+    try:
+        from app.referrals import redact_referral_amount
+    except ImportError:
+        from app.referrals import redact_referral_amount
+    return redact_referral_amount(item, current_user.role)
 
 COMPLETED_LOCK_DETAIL = "This report is completed. Patient and report details can no longer be edited (only Super Admin can)."
 
@@ -1395,6 +1418,7 @@ async def save_report(
         except ImportError:
             from app.routers.approvals import create_pending_approval, announce_pending_approval, pending_response
         payload = report_in.model_dump() if hasattr(report_in, "model_dump") else report_in.dict()
+        payload["referralAmount"] = None
         appr = create_pending_approval(
             db, current_user, action_type="CREATE_CASE", entity_type="case", entity_id=None, payload=payload,
         )
@@ -1402,7 +1426,14 @@ async def save_report(
         return pending_response(data, "New patient record sent to the Super Admin for approval.")
     elif role != "SUPER_ADMIN":
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    return await save_report_core(report_in, db)
+    if role != "SUPER_ADMIN":
+        report_in.referralAmount = None
+    result = await save_report_core(report_in, db)
+    try:
+        from app.referrals import redact_referral_amount
+    except ImportError:
+        from app.referrals import redact_referral_amount
+    return redact_referral_amount(result, current_user.role)
 
 
 async def save_report_core(report_in: ReportCreate, db: Session):
@@ -1572,6 +1603,37 @@ async def save_report_core(report_in: ReportCreate, db: Session):
     _cpid = (getattr(report_in, "centerPatientId", None) or "").strip()[:40]
     if _cpid:
         meta_payload["centerPatientId"] = _cpid
+    # Referral payout choice for this report. A later save (sign-off) keeps the stored choice
+    # unless a new one is sent.
+    prior_case_row = db.query(CaseDB).filter(CaseDB.id == rep_id).first()
+    prev_meta = (prior_case_row.metadata_ or {}) if prior_case_row else {}
+    person_id = (getattr(report_in, "referralPersonId", None) or "").strip() or prev_meta.get("referralPersonId")
+    if not person_id:
+        try:
+            from app import referrals as referral_svc
+        except ImportError:
+            from app import referrals as referral_svc
+        try:
+            referral_svc.ensure_referral_tables()
+            _assignment, _person = referral_svc.match_assignment(
+                db, report_in.radiologyCenterId, report_in.referringPhysicianId, report_in.referringPhysicianName
+            )
+            if _person:
+                person_id = _person.id
+        except Exception:
+            person_id = None
+    if person_id:
+        meta_payload["referralPersonId"] = person_id
+        report_in.referringPhysicianId = person_id
+    if getattr(report_in, "referralAmount", None) is not None:
+        try:
+            amount = int(report_in.referralAmount)
+        except (TypeError, ValueError):
+            amount = None
+        if amount is not None and amount >= 0:
+            meta_payload["referralAmountOverride"] = amount
+    elif prev_meta.get("referralAmountOverride") is not None:
+        meta_payload["referralAmountOverride"] = prev_meta.get("referralAmountOverride")
 
     # 1. Save or update Cases table
     case_obj = db.query(CaseDB).filter(CaseDB.id == rep_id).first()
@@ -1797,7 +1859,11 @@ async def save_report_core(report_in: ReportCreate, db: Session):
             db.commit()
             if report_row:
                 result = enrich_case_item(db_to_schema(report_row), case_obj, studies)
-            await manager.broadcast({"type": "NEW_REPORT", "report": result})
+            try:
+                from app.referrals import redact_referral_amount
+            except ImportError:
+                from app.referrals import redact_referral_amount
+            await manager.broadcast({"type": "NEW_REPORT", "report": redact_referral_amount(result, None)})
             return result
         # All studies signed (or single-study legacy complete) → finalize once
         finalize = await finalize_case_if_complete(db, case_obj, studies)
@@ -1833,9 +1899,13 @@ async def save_report_core(report_in: ReportCreate, db: Session):
             legacy_billing_failed = True
 
     if not (report_in.status == "Completed" and legacy_billing_failed):
+        try:
+            from app.referrals import redact_referral_amount
+        except ImportError:
+            from app.referrals import redact_referral_amount
         await manager.broadcast({
             "type": "NEW_REPORT" if report_in.status != "Completed" else "REPORT_COMPLETED",
-            "report": result
+            "report": redact_referral_amount(result, None)
         })
     return result
 
@@ -1985,15 +2055,20 @@ async def claim_report(
             updated_result = enrich_case_item(updated_result, case, studies)
 
     # Broadcast real-time REPORT_CLAIMED event via WebSocket
+    try:
+        from app.referrals import redact_referral_amount
+    except ImportError:
+        from app.referrals import redact_referral_amount
+    broadcast_report = redact_referral_amount(updated_result, None)
     await manager.broadcast({
         "type": "REPORT_CLAIMED",
         "reportId": target_case_id,
         "claimedByDoctorId": claim_req.doctorId,
         "claimedByDoctorName": claim_req.doctorName,
-        "report": updated_result
+        "report": broadcast_report
     })
 
-    return updated_result
+    return redact_referral_amount(updated_result, current_user.role)
 
 @router.post("/{report_id}/reject")
 async def reject_report(report_id: str, req: RejectReportRequest, db: Session = Depends(get_db)):
@@ -2020,6 +2095,8 @@ class CaseDetailsUpdate(BaseModel):
     gender: Optional[str] = None
     phone: Optional[str] = None
     referringPhysicianName: Optional[str] = None
+    referralAmount: Optional[int] = None
+    referralAmountClear: Optional[bool] = None
     clinicalNotes: Optional[str] = None
     isUrgent: Optional[bool] = None
     isPortable: Optional[bool] = None
@@ -2079,6 +2156,9 @@ async def update_case_details(
         raise HTTPException(status_code=403, detail="You are not allowed to edit patient records")
 
     raw = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+    if role != "SUPER_ADMIN":
+        raw.pop("referralAmount", None)
+        raw.pop("referralAmountClear", None)
     try:
         details = case_ops.clean_case_details(raw)
     except ValueError as ve:
@@ -2087,7 +2167,11 @@ async def update_case_details(
     before = case_ops.case_details_snapshot(case)
     changes = case_ops.changed_fields(before, details)
     if not changes and not add_images:
-        return {"updated": False, "message": "No changes", "report": _report_item(db, case.id)}
+        try:
+            from app.referrals import redact_referral_amount
+        except ImportError:
+            from app.referrals import redact_referral_amount
+        return {"updated": False, "message": "No changes", "report": redact_referral_amount(_report_item(db, case.id), current_user.role)}
 
     if role in ("MANAGER", "CENTER"):
         try:
@@ -2096,6 +2180,8 @@ async def update_case_details(
             from app.routers.approvals import create_pending_approval, announce_pending_approval, pending_response
         staged_images = case_ops.store_added_images(case.id, add_images)
         payload = {**before, **details, "patientNumber": case.patient_number, "id": case.id}
+        payload.pop("referralAmount", None)
+        payload.pop("referralAmountClear", None)
         new_date = details.get("studyDate")
         if not new_date and isinstance(details.get("studyDates"), dict) and details.get("studyDates"):
             dated = set(details["studyDates"].values())
@@ -2118,11 +2204,25 @@ async def update_case_details(
         return pending_response(data, "Edit sent to the Super Admin for review. It will show once approved (In Review).")
 
     before, applied, added = case_ops.apply_case_details(db, case, details, add_images)
+    if any(key in applied for key in ("referralAmount", "referralAmountClear", "referringPhysicianName")):
+        try:
+            from app import billing as billing_svc
+        except ImportError:
+            from app import billing as billing_svc
+        try:
+            billing_svc.refresh_referral_payout_for_case(db, case.id)
+        except ValueError as be:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(be))
     case_ops.add_edit_note(db, case, current_user, case_ops.describe_changes(before, applied, added))
     db.commit()
     item = _report_item(db, case.id)
-    await manager.broadcast({"type": "CASE_UPDATED", "reportId": case.id, "caseId": case.id, "report": item})
-    return {"updated": True, "changes": applied, "addedImages": added, "report": item}
+    try:
+        from app.referrals import redact_referral_amount
+    except ImportError:
+        from app.referrals import redact_referral_amount
+    await manager.broadcast({"type": "CASE_UPDATED", "reportId": case.id, "caseId": case.id, "report": redact_referral_amount(item, None)})
+    return {"updated": True, "changes": applied, "addedImages": added, "report": redact_referral_amount(item, current_user.role)}
 
 
 @router.delete("/{report_id}", status_code=204)

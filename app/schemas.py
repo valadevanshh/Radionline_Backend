@@ -112,6 +112,8 @@ class CenterBase(BaseModel):
     reportLayout: Optional[CenterReportLayout] = None
     logoUrl: Optional[str] = None
     documents: Optional[List[ProfileDocument]] = None
+    # Super Admin: referral people assigned to this centre, with payout per report.
+    referralAssignments: Optional[List[Dict[str, Any]]] = None
 
     @model_validator(mode="after")
     def unique_letterhead_names(self):
@@ -154,6 +156,9 @@ class ReportBase(BaseModel):
     bodyParts: List[str]
     referringPhysicianId: str
     referringPhysicianName: str
+    # Assigned referral person for this report, and an optional per-report rupee payout.
+    referralPersonId: Optional[str] = None
+    referralAmount: Optional[int] = None
     assignedDoctorId: Optional[str] = None
     assignedDoctorName: Optional[str] = None
     assignedDoctorDegree: Optional[str] = "M.D. (Radiodiagnosis)"

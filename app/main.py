@@ -11,6 +11,7 @@ from app.routers import notifications as notifications_router
 from app.routers import center_users, annotations
 from app.routers import admin_users
 from app.routers import payees as payees_router
+from app.routers import referrals as referrals_router
 from app.routers import wallet as wallet_router
 
 logging.basicConfig(level=logging.INFO)
@@ -138,6 +139,15 @@ try:
     ensure_wallet_tables()  # no bind — sets module _ensured
 except Exception as e:
     logger.warning(f"Wallet tables ensure skipped: {e}")
+
+try:
+    from app.referrals import ensure_referral_tables
+except ImportError:
+    from app.referrals import ensure_referral_tables
+try:
+    ensure_referral_tables(engine)
+except Exception as e:
+    logger.warning(f"Referral tables ensure skipped: {e}")
 try:
     start_daily_scheduler()
 except Exception as e:
@@ -164,6 +174,7 @@ app.include_router(admin_users.router, prefix=settings.API_PREFIX)
 from app.routers import managers as managers_router
 app.include_router(managers_router.router, prefix=settings.API_PREFIX)
 app.include_router(payees_router.router, prefix=settings.API_PREFIX)
+app.include_router(referrals_router.router, prefix=settings.API_PREFIX)
 app.include_router(wallet_router.router, prefix=settings.API_PREFIX)
 try:
     from app.routers import audit_log as audit_log_router
