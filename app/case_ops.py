@@ -5,7 +5,7 @@ from app.names import clean_dr
 import re
 import secrets
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session, object_session
@@ -116,6 +116,9 @@ def case_details_snapshot(case: CaseDB) -> dict:
         "studyDate": case.study_date,
         "studyDates": _study_dates_snapshot(case),
         "studyLabels": _study_labels(case),
+        "uploadedAt": case.created_at,
+        "completedAt": _case_completed_at(case),
+        "reportDate": _case_report_date(case),
     }
 
 
@@ -133,6 +136,71 @@ def _study_dates_snapshot(case: CaseDB) -> dict:
         return {}
     rows = sess.query(StudyDB).filter(StudyDB.case_id == case.id).all()
     return {st.id: (st.metadata_ or {}).get("studyDate") or case.study_date for st in rows}
+
+
+def study_date_iso(dmy: str) -> str:
+    """DD-MM-YYYY -> YYYY-MM-DD."""
+    d, m, y = normalize_study_date(dmy).split("-")
+    return f"{y}-{m}-{d}"
+
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def shift_timestamp_to_study_date(value, dmy: str):
+    """Move a stored timestamp onto the study date in IST and keep the clock time."""
+    if value is None or str(value).strip() == "":
+        return value
+    raw = str(value).strip()
+    core = raw[:-1] if raw.endswith("Z") or raw.endswith("z") else raw
+    try:
+        dt = datetime.fromisoformat(core)
+    except ValueError:
+        return raw
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local = dt.astimezone(_IST)
+    day, month, year = [int(part) for part in normalize_study_date(dmy).split("-")]
+    shifted = local.replace(year=year, month=month, day=day).astimezone(timezone.utc)
+    out = shifted.replace(tzinfo=None).isoformat()
+    if shifted.microsecond == 0 and out.endswith(".000000"):
+        out = out[:-7]
+    return out + "Z"
+
+
+def _studies_for(case: CaseDB):
+    sess = object_session(case)
+    if sess is None:
+        return []
+    return sess.query(StudyDB).filter(StudyDB.case_id == case.id).all()
+
+
+def _case_completed_at(case: CaseDB):
+    signed = [st.signed_at for st in _studies_for(case) if st.signed_at]
+    return max(signed) if signed else None
+
+
+def _study_report_date_value(study) -> Optional[str]:
+    meta = study.metadata_ or {}
+    if meta.get("reportDate"):
+        return str(meta.get("reportDate"))[:10]
+    signed = getattr(study, "signed_at", None)
+    if not signed:
+        return None
+    raw = str(signed).replace("Z", "")
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return str(signed)[:10]
+    return dt.strftime("%Y-%m-%d")
+
+
+def _case_report_date(case: CaseDB):
+    for st in _studies_for(case):
+        value = _study_report_date_value(st)
+        if value:
+            return value
+    return None
 
 
 def normalize_study_date(value) -> str:
@@ -232,6 +300,8 @@ def describe_changes(before: dict, changes: dict, added_images: int = 0) -> str:
                 parts.append(f"Study date ({(before.get('studyLabels') or {}).get(sid, sid)}): {_fmt(prev.get(sid))} -> {_fmt(d)}")
             continue
         parts.append(f"{FIELD_LABELS.get(k, k)}: {_fmt(before.get(k))} -> {_fmt(v)}")
+    if "studyDate" in changes or "studyDates" in changes:
+        parts.append("Uploaded date, completed date and report date follow the new date")
     if added_images:
         parts.append(f"{added_images} image(s) added")
     return "; ".join(parts)
@@ -314,17 +384,41 @@ def apply_case_details(
             row.is_urgent = changes["isUrgent"]
         if "studyDate" in changes:
             row.study_date = changes["studyDate"]
+            row.created_at = shift_timestamp_to_study_date(row.created_at, changes["studyDate"])
+            meta = dict(row.metadata_ or {})
+            meta["reportDate"] = study_date_iso(changes["studyDate"])
+            row.metadata_ = meta
         row.metadata_ = _apply_meta(row.metadata_)
         flag_modified(row, "metadata_")
+
+    study_date_changes = dict(changes.get("studyDates") or {})
+    if "studyDate" in changes:
+        for st in studies:
+            study_date_changes.setdefault(st.id, changes["studyDate"])
+    elif study_date_changes and len(set(study_date_changes.values())) == 1 and len(study_date_changes) == len(studies):
+        only = next(iter(study_date_changes.values()))
+        case.study_date = only
+        case.created_at = shift_timestamp_to_study_date(case.created_at, only)
+        if report:
+            report.study_date = only
+            report.created_at = shift_timestamp_to_study_date(report.created_at, only)
 
     now = _now_iso()
     history_field_changes = {k: changes[k] for k in _HISTORY_FIELDS if k in changes}
     for st in studies:
-        if st.id in (changes.get("studyDates") or {}):
+        new_study_date = study_date_changes.get(st.id)
+        if new_study_date:
             smeta = dict(st.metadata_ or {})
-            smeta["studyDate"] = changes["studyDates"][st.id]
+            smeta["studyDate"] = new_study_date
+            # Report date follows the patient date, including a date the doctor had edited.
+            smeta["reportDate"] = study_date_iso(new_study_date)
             st.metadata_ = smeta
             flag_modified(st, "metadata_")
+            st.created_at = shift_timestamp_to_study_date(st.created_at, new_study_date)
+            if st.signed_at:
+                st.signed_at = shift_timestamp_to_study_date(st.signed_at, new_study_date)
+            for img in db.query(StudyImageDB).filter(StudyImageDB.study_id == st.id).all():
+                img.created_at = shift_timestamp_to_study_date(img.created_at, new_study_date)
         if "isUrgent" in changes:
             st.is_urgent = changes["isUrgent"]
 
