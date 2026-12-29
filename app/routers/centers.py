@@ -170,8 +170,9 @@ class ReferrerIn(BaseModel):
     name: str
     # Referral cut for this referring doctor (optional)
     hasCut: bool = False
-    cutType: Optional[str] = None  # "percent" | "fixed"
+    cutType: Optional[str] = None  # fixed | percent | rates | percent_rates
     cutValue: Optional[float] = None
+    cutAdditional: Optional[float] = None
 
 
 def _referrers(c: CenterDB) -> list:
@@ -213,26 +214,27 @@ def add_referrer(center_id: str, body: ReferrerIn, db: Session = Depends(get_db)
         raise HTTPException(status_code=400, detail="Referring doctor name is required")
     # Only the Super Admin sets a payout. A centre can save the name for later reports.
     if body.hasCut and current_user.role == "SUPER_ADMIN":
-        if body.cutType not in ("percent", "fixed"):
-            raise HTTPException(status_code=400, detail="Choose % or fixed amount for the referral cut")
         try:
             from app import referrals as referral_svc
         except ImportError:
             from app import referrals as referral_svc
+        if body.cutType not in referral_svc.AMOUNT_TYPES:
+            raise HTTPException(status_code=400, detail="Choose how this referral amount is paid")
         referral_svc.ensure_referral_tables()
         try:
-            kind, value = referral_svc.validate_amount(body.cutType, body.cutValue)
+            kind, value, extra = referral_svc.validate_amount(body.cutType, body.cutValue, body.cutAdditional)
             person = referral_svc.ensure_person_for_name(db, name)
-            saved = referral_svc.upsert_center_assignment(db, center_id, person.id, kind, value)
+            saved = referral_svc.upsert_center_assignment(db, center_id, person.id, kind, value, extra)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         db.commit()
         return {
             "name": person.name,
             "referralPersonId": person.id,
-            "hasCut": value > 0,
-            "cutType": kind if value > 0 else None,
-            "cutValue": value if value > 0 else None,
+            "hasCut": value > 0 or extra > 0,
+            "cutType": kind if value > 0 or extra > 0 else None,
+            "cutValue": value if value > 0 or extra > 0 else None,
+            "cutAdditional": extra if kind in referral_svc.SPLIT_AMOUNT_TYPES and (value > 0 or extra > 0) else None,
             "amountType": saved["amountType"],
             "amountValue": saved["amountValue"],
         }

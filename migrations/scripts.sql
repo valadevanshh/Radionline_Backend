@@ -430,6 +430,7 @@ CREATE TABLE IF NOT EXISTS center_referral_assignments (
     referral_person_id VARCHAR(100) NOT NULL,
     amount_type VARCHAR(20) NOT NULL DEFAULT 'fixed',
     amount_value INTEGER NOT NULL DEFAULT 0,
+    amount_additional INTEGER NOT NULL DEFAULT 0,
     updated_at VARCHAR(50),
     UNIQUE (center_id, referral_person_id)
 );

@@ -273,6 +273,86 @@ check("delete removes the centre name", "DR. SHAH" not in names and "DR. KAPOOR"
 past = c.get("/api/invoices", headers=SA, params={"partyType": "referrer", "partyId": person_id}).json()
 check("past referral invoice stays after delete", past and past[0]["totalAmount"] == 70, past)
 
+
+def sign_case(name, body_parts, uploads):
+    created = c.post("/api/reports", headers=SA, json={
+        "fullName": name,
+        "patientNumber": "",
+        "age": 44,
+        "gender": "Male",
+        "phone": "9000000055",
+        "radiologyCenterId": center_id,
+        "radiologyCenterName": "ignored",
+        "referringPhysicianId": kapoor_id,
+        "referringPhysicianName": "DR. KAPOOR",
+        "assignedDoctorIds": ["ALL"],
+        "status": "Pending",
+        "studyDate": "11-11-2026",
+        "modality": "X-Ray",
+        "bodyParts": body_parts,
+        "studyUploads": uploads,
+    })
+    check(f"upload {name}", created.status_code == 200, created.text)
+    cid = created.json()["id"]
+    c.post(f"/api/reports/{cid}/claim", headers=DOC, json={"doctorId": doctor_id, "doctorName": "Ann Ray"})
+    studies = c.get(f"/api/reports/{cid}", headers=SA).json().get("studies") or []
+    for study in studies:
+        signed = c.post(
+            f"/api/reports/{cid}/studies/{study['id']}/sign",
+            headers=DOC,
+            json={"findings": "Normal.", "impression": "Normal."},
+        )
+        check(f"sign {name} {study.get('bodyPart')}", signed.status_code == 200, signed.text)
+    return cid
+
+
+def kapoor_amount(case_id):
+    invoices = c.get("/api/invoices", headers=SA, params={"partyType": "referrer", "partyId": kapoor_id}).json()
+    detail = c.get(f"/api/invoices/{invoices[0]['id']}", headers=SA).json() if invoices else {}
+    line = next((row for row in detail.get("lineItems") or [] if row.get("caseId") == case_id), None)
+    return None if not line else line.get("amount")
+
+
+rejected = c.put(f"/api/centers/{center_id}/referral-assignments", headers=SA, json=[
+    {"referralPersonId": kapoor_id, "amountType": "view", "amountValue": 10},
+])
+check("per view is not a referral pay type", rejected.status_code == 400, rejected.text)
+
+c.put(f"/api/centers/{center_id}/referral-assignments", headers=SA, json=[
+    {"referralPersonId": kapoor_id, "amountType": "rates", "amountValue": 20, "amountAdditional": 8},
+])
+rate_case = sign_case(
+    "RATE PATIENT",
+    ["CHEST PA", "RIGHT HAND"],
+    [
+        {"bodyPart": "CHEST PA", "images": [], "views": ["PA"]},
+        {"bodyPart": "RIGHT HAND", "images": [], "views": ["AP", "OBLIQUE"]},
+    ],
+)
+check("rupee first view plus extra view follows centre pricing", kapoor_amount(rate_case) == 48, kapoor_amount(rate_case))
+
+# Default centre rates are ₹30 first and ₹15 extra. 50% of 30 is 15, 20% of 15 is 3.
+# Chest pays 15. Right hand pays 15 + 3. Total 33.
+c.put(f"/api/centers/{center_id}/referral-assignments", headers=SA, json=[
+    {"referralPersonId": kapoor_id, "amountType": "percent_rates", "amountValue": 50, "amountAdditional": 20},
+])
+percent_rate_case = sign_case(
+    "PERCENT RATE PATIENT",
+    ["CHEST PA", "RIGHT HAND"],
+    [
+        {"bodyPart": "CHEST PA", "images": [], "views": ["PA"]},
+        {"bodyPart": "RIGHT HAND", "images": [], "views": ["AP", "OBLIQUE"]},
+    ],
+)
+check("percent first view plus extra view uses centre view charges", kapoor_amount(percent_rate_case) == 33, kapoor_amount(percent_rate_case))
+
+# 10% of the ₹15 extra view is ₹1.50, which rounds up to ₹2. First view 10% of ₹30 is ₹3.
+c.put(f"/api/centers/{center_id}/referral-assignments", headers=SA, json=[
+    {"referralPersonId": kapoor_id, "amountType": "percent_rates", "amountValue": 10, "amountAdditional": 10},
+])
+round_case = sign_case("PERCENT ROUND PATIENT", ["RIGHT HAND"], [{"bodyPart": "RIGHT HAND", "images": [], "views": ["AP", "OBLIQUE"]}])
+check("half rupee percent on an extra view rounds up", kapoor_amount(round_case) == 5, kapoor_amount(round_case))
+
 failed = [n for n, ok in results if not ok]
 print(f"{len(results) - len(failed)}/{len(results)} passed")
 if failed:

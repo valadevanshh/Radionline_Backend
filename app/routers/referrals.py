@@ -25,6 +25,7 @@ class ReferralAssignmentIn(BaseModel):
     referralPersonId: str
     amountType: str = "fixed"
     amountValue: int = 0
+    amountAdditional: int = 0
 
 
 def _clean_optional(value: Optional[str], n: int) -> Optional[str]:
@@ -180,6 +181,7 @@ def list_center_assignments(
         if user.role != "SUPER_ADMIN":
             item.pop("amountType", None)
             item.pop("amountValue", None)
+            item.pop("amountAdditional", None)
         out.append(item)
     return out
 

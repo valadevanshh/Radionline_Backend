@@ -40,7 +40,26 @@ def ensure_referral_tables(bind=None) -> None:
         bind=target,
         tables=[ReferralPersonDB.__table__, CenterReferralAssignmentDB.__table__],
     )
+    _ensure_assignment_columns(target)
     _ensured = True
+
+
+def _ensure_assignment_columns(bind) -> None:
+    """Add amount_additional on databases created before first and extra view payouts."""
+    from sqlalchemy import inspect as sa_inspect, text as sa_text
+
+    try:
+        have = {c["name"] for c in sa_inspect(bind).get_columns("center_referral_assignments")}
+    except Exception:
+        return
+    if "amount_additional" in have:
+        return
+    ddl = "INTEGER NOT NULL DEFAULT 0"
+    with bind.begin() as conn:
+        if bind.dialect.name == "postgresql":
+            conn.execute(sa_text(f"ALTER TABLE center_referral_assignments ADD COLUMN IF NOT EXISTS amount_additional {ddl}"))
+        else:
+            conn.execute(sa_text(f"ALTER TABLE center_referral_assignments ADD COLUMN amount_additional {ddl}"))
 
 
 def now_iso() -> str:
@@ -77,6 +96,7 @@ def assignment_to_dict(row: CenterReferralAssignmentDB, person: Optional[Referra
         "phone": person.phone if person else None,
         "amountType": row.amount_type or "fixed",
         "amountValue": int(row.amount_value or 0),
+        "amountAdditional": int(getattr(row, "amount_additional", 0) or 0),
         "updatedAt": row.updated_at,
     }
 
@@ -91,17 +111,26 @@ def percent_of_charge(center_charge: int, percent: int) -> int:
     return int(raw.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def validate_amount(amount_type: str, amount_value) -> tuple[str, int]:
+AMOUNT_TYPES = ("fixed", "percent", "rates", "percent_rates")
+SPLIT_AMOUNT_TYPES = ("rates", "percent_rates")
+PERCENT_AMOUNT_TYPES = ("percent", "percent_rates")
+
+
+def validate_amount(amount_type: str, amount_value, amount_additional=0) -> tuple[str, int, int]:
     kind = (amount_type or "fixed").strip().lower()
-    if kind not in ("fixed", "percent"):
-        raise ValueError("Referral amount must be a fixed rupee amount or a percent")
+    if kind not in AMOUNT_TYPES:
+        raise ValueError("Choose per report, percent of charge, rupees for first and extra view, or percent for first and extra view")
     try:
         value = round_rupees(amount_value or 0)
+        extra = round_rupees(amount_additional or 0)
     except (TypeError, ValueError, ArithmeticError):
         raise ValueError("Referral amount must be a whole number")
-    if value < 0 or (kind == "percent" and value > 100) or (kind == "fixed" and value > 1000000):
+    if kind not in SPLIT_AMOUNT_TYPES:
+        extra = 0
+    over_percent = kind in PERCENT_AMOUNT_TYPES and (value > 100 or extra > 100)
+    if value < 0 or extra < 0 or value > 1000000 or extra > 1000000 or over_percent:
         raise ValueError("Invalid referral amount")
-    return kind, value
+    return kind, value, extra
 
 
 def live_person(db: Session, person_id: str) -> Optional[ReferralPersonDB]:
@@ -153,9 +182,10 @@ def sync_center_referrer_names(db: Session, center_id: str) -> None:
         kept.append({
             "name": person.name,
             "referralPersonId": person.id,
-            "hasCut": int(assignment.amount_value or 0) > 0,
-            "cutType": assignment.amount_type if int(assignment.amount_value or 0) > 0 else None,
-            "cutValue": int(assignment.amount_value or 0) if int(assignment.amount_value or 0) > 0 else None,
+            "hasCut": _assignment_pays(assignment),
+            "cutType": assignment.amount_type if _assignment_pays(assignment) else None,
+            "cutValue": int(assignment.amount_value or 0) if _assignment_pays(assignment) else None,
+            "cutAdditional": int(getattr(assignment, "amount_additional", 0) or 0) if (assignment.amount_type or "") in SPLIT_AMOUNT_TYPES else None,
         })
     meta["referringDoctors"] = kept
     center.metadata_ = meta
@@ -180,20 +210,25 @@ def replace_center_assignments(db: Session, center_id: str, items: list) -> list
         person = live_person(db, person_id)
         if not person:
             raise ValueError("Referral person not found")
-        kind, value = validate_amount((raw or {}).get("amountType"), (raw or {}).get("amountValue"))
+        kind, value, extra = validate_amount(
+            (raw or {}).get("amountType"),
+            (raw or {}).get("amountValue"),
+            (raw or {}).get("amountAdditional"),
+        )
         seen.add(person_id)
-        cleaned.append((person, kind, value))
+        cleaned.append((person, kind, value, extra))
 
     db.query(CenterReferralAssignmentDB).filter(CenterReferralAssignmentDB.center_id == center_id).delete()
     ts = now_iso()
     saved = []
-    for person, kind, value in cleaned:
+    for person, kind, value, extra in cleaned:
         row = CenterReferralAssignmentDB(
             id=f"cra-{int(time.time() * 1000)}-{person.id}"[:100],
             center_id=center_id,
             referral_person_id=person.id,
             amount_type=kind,
             amount_value=value,
+            amount_additional=extra,
             updated_at=ts,
         )
         db.add(row)
@@ -238,6 +273,9 @@ def payout_for_case(db: Session, case: CaseDB, center_charge: int) -> Optional[d
     elif (assignment.amount_type or "fixed") == "percent":
         amount = percent_of_charge(center_charge, int(assignment.amount_value or 0))
         source = "center-percent"
+    elif (assignment.amount_type or "fixed") in SPLIT_AMOUNT_TYPES:
+        amount = _priced_assignment_amount(db, case, assignment)
+        source = f"center-{assignment.amount_type}"
     else:
         amount = int(assignment.amount_value or 0)
         source = "center-fixed"
@@ -249,8 +287,41 @@ def payout_for_case(db: Session, case: CaseDB, center_charge: int) -> Optional[d
         "amount": amount,
         "amountType": assignment.amount_type,
         "amountValue": int(assignment.amount_value or 0),
+        "amountAdditional": int(getattr(assignment, "amount_additional", 0) or 0),
         "source": source,
     }
+
+
+def _assignment_pays(assignment) -> bool:
+    return int(assignment.amount_value or 0) > 0 or int(getattr(assignment, "amount_additional", 0) or 0) > 0
+
+
+def _priced_assignment_amount(db: Session, case: CaseDB, assignment) -> int:
+    """First view plus each extra view. Units match centre billing, including bilateral.
+
+    Each body part starts again at the first view. Rupee mode pays the saved
+    amounts. Percent mode pays that percent of the centre's first-view charge
+    and of the centre's extra-view charge. A half rupee rounds up on each view.
+    """
+    try:
+        from app.billing import billing_ordered_studies, _study_billing_units, rates_for_center
+    except ImportError:
+        from app.billing import billing_ordered_studies, _study_billing_units, rates_for_center
+    studies = billing_ordered_studies(db, case.id)
+    kind = assignment.amount_type or "fixed"
+    value = int(assignment.amount_value or 0)
+    extra = int(getattr(assignment, "amount_additional", 0) or 0)
+    units = [_study_billing_units(study) for study in studies]
+    if kind == "percent_rates":
+        rates = rates_for_center(db, case.radiology_center_id)
+        value = percent_of_charge(rates.center_first, value)
+        extra = percent_of_charge(rates.center_additional, extra)
+    total = 0
+    for count in units:
+        if count <= 0:
+            continue
+        total += value + extra * (count - 1)
+    return total
 
 
 def find_live_person_by_name(db: Session, name: Optional[str]) -> Optional[ReferralPersonDB]:
@@ -283,12 +354,12 @@ def ensure_person_for_name(db: Session, name: Optional[str]) -> ReferralPersonDB
     return row
 
 
-def upsert_center_assignment(db: Session, center_id: str, person_id: str, amount_type: str, amount_value) -> dict:
+def upsert_center_assignment(db: Session, center_id: str, person_id: str, amount_type: str, amount_value, amount_additional=0) -> dict:
     """Set one centre assignment without removing the centre's other referral people."""
     person = live_person(db, person_id)
     if not person:
         raise ValueError("Referral person not found")
-    kind, value = validate_amount(amount_type, amount_value)
+    kind, value, extra = validate_amount(amount_type, amount_value, amount_additional)
     row = (
         db.query(CenterReferralAssignmentDB)
         .filter(
@@ -301,6 +372,7 @@ def upsert_center_assignment(db: Session, center_id: str, person_id: str, amount
     if row:
         row.amount_type = kind
         row.amount_value = value
+        row.amount_additional = extra
         row.updated_at = ts
     else:
         row = CenterReferralAssignmentDB(
@@ -309,6 +381,7 @@ def upsert_center_assignment(db: Session, center_id: str, person_id: str, amount
             referral_person_id=person.id,
             amount_type=kind,
             amount_value=value,
+            amount_additional=extra,
             updated_at=ts,
         )
         db.add(row)
@@ -378,6 +451,7 @@ def public_referrers(rows, role: Optional[str]) -> list:
             item["hasCut"] = False
             item["cutType"] = None
             item["cutValue"] = None
+            item["cutAdditional"] = None
         out.append(item)
     return out
 

@@ -235,7 +235,10 @@ class ReferralPersonDB(Base):
 
 class CenterReferralAssignmentDB(Base):
     """Referral person assigned to a centre, with the payout for each referred report.
-    amount_type: fixed (INR per report) | percent (of that report's centre charge).
+    amount_type: fixed (INR per report) | percent (of that report's centre charge)
+    | rates (INR for the first view of each body part, amount_additional for each
+    later view) | percent_rates (percent of the centre first-view charge, and
+    amount_additional percent of the centre extra-view charge).
     Changing a row affects new sign-offs only."""
     __tablename__ = "center_referral_assignments"
     __table_args__ = (
@@ -248,6 +251,7 @@ class CenterReferralAssignmentDB(Base):
     referral_person_id = Column(String(100), nullable=False, index=True)
     amount_type = Column(String(20), nullable=False, default="fixed")
     amount_value = Column(Integer, nullable=False, default=0)
+    amount_additional = Column(Integer, nullable=False, default=0)
     updated_at = Column(String(50), nullable=True)
 
 
